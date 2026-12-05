@@ -27,9 +27,9 @@ unkernel.wasm (npm) ─▶ reserve memory ─▶ Asyncify ─▶ lower i64 ─�
    stack and resumes another. Flash can't do that. After Binaryen's Asyncify
    pass, the host can switch in software. It unwinds the current task's call
    stack into that task's buffer, then rewinds the next task's buffer, or
-   starts `ret_from_fork` fresh for a new task. Idle (`poll_oneoff`) and
-   `sched_yield` unwind too, which hands control back to Flash between
-   frames.
+   starts `ret_from_fork` fresh for a new task. Idle (`poll_oneoff`),
+   `sched_yield` and clock reads (`clock_time_get`, once a frame's time is
+   up) unwind too, which hands control back to Flash between frames.
 4. **Lower i64.** The kernel is 64-bit internally (64-bit `long`s on 32-bit
    wasm memory). AVM2 has no 64-bit integers, so every i64 operation becomes
    several i32 ones.
@@ -54,11 +54,16 @@ In native Ruffle desktop on a 2-core cloud VM, with software GL:
 
 | Milestone | Wall clock |
 |---|---|
-| Kernel reaches `Run /init` | ~1 min 50 s (37 s of kernel time) |
-| Busybox shell prompt | ~3 min 10 s |
+| First kernel message | ~70 s |
+| Kernel reaches `Run /init` | ~2 min 50 s (38 s of kernel time) |
+| Busybox shell prompt | ~3 min 20 s |
+| A command like `uname -m` or `ls /` | 0.3–2 s |
 
-Every frame the player runs about 60 ms of kernel work, then yields, so it
-stays responsive while it boots.
+No Ruffle flags are needed. The first stretch of early boot runs as one long
+call, and the player shows nothing until it ends. After that, the kernel
+yields back to Flash every 60 ms of work (at its clock reads, task switches
+and idle waits), so the terminal updates live and the player stays
+responsive.
 
 ## Building
 

@@ -216,6 +216,13 @@ const wasi = {
     return 0;
   },
   clock_time_get(id, prec, outP) {
+    // Also a yield point (it is in the Asyncify import list): the kernel
+    // reads the clock often, even before its scheduler runs.
+    if (state() === 2) ex.asyncify_stop_rewind();
+    else if (performance.now() - sliceStart > 20) {
+      unwindCurrent({ kind: "idle", ms: 0 });
+      return 0;
+    }
     dv().setBigUint64(outP, nowNs(), true);
     return 0;
   },
