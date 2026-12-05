@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>funkernel: Linux booting in Flash (Ruffle)</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  body { margin: 0; font-family: system-ui, sans-serif; background: #1b1d22; color: #ddd; }
+  header { padding: 14px 20px 6px; max-width: 840px; }
+  header h1 { margin: 0; font-size: 20px; color: #fff; }
+  header p { margin: 6px 0 0; font-size: 14px; color: #aab; }
+  a { color: #8cf; }
+  #stage { width: 800px; height: 600px; margin: 10px 20px; background: #101010; }
+  #status { margin: 0 20px; font-size: 13px; color: #9a9; }
+  footer { margin: 14px 20px 30px; font-size: 13px; color: #889; max-width: 840px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>funkernel</h1>
+  <p>A real Linux kernel (<a href="https://github.com/pithings/unkernel">unkernel</a>, Linux compiled to WebAssembly) converted to Flash AVM2 bytecode with <a href="https://github.com/RoyWiggins/wasm2flash">wasm2flash</a>, booting to a busybox shell inside <a href="https://ruffle.rs">Ruffle</a>. User programs are aarch64 binaries, emulated by the kernel, which is itself interpreted by Ruffle. It is very slow: expect a few minutes to reach the shell prompt.</p>
+</header>
+<div id="stage"></div>
+<div id="status">Starting...</div>
+<footer>
+  Click the player, then type at the <code>base ~ #</code> prompt. Native Ruffle desktop: <code>ruffle unkernel.swf</code>.
+  Source: <a href="https://github.com/RoyWiggins/funkernel">github.com/RoyWiggins/funkernel</a>.
+  The SWF contains the Linux kernel and busybox (GPL-2.0); their source is in the unkernel repository.
+</footer>
+<script>
+  const params = new URLSearchParams(location.search);
+  const RUFFLE = params.get("ruffle") || "https://cdn.jsdelivr.net/npm/@ruffle-rs/ruffle@0.8.0/ruffle.js";
+  const status = (t) => (document.getElementById("status").textContent = t);
+  function loadScript(src) {
+    return new Promise((resolve, reject) => {
+      const s = document.createElement("script");
+      s.src = src; s.onload = resolve; s.onerror = reject;
+      document.head.appendChild(s);
+    });
+  }
+  (async () => {
+    window.RufflePlayer = window.RufflePlayer || {};
+    window.RufflePlayer.config = {
+      autoplay: "on", unmuteOverlay: "hidden", splashScreen: true, letterbox: "off",
+      contextMenu: "on", warnOnUnsupportedContent: false, showSwfDownload: true,
+      maxExecutionDuration: 100000, logLevel: "warn",
+    };
+    await loadScript(RUFFLE);
+    const ruffle = (window.RufflePlayer.sources && window.RufflePlayer.sources.local) || window.RufflePlayer.newest();
+    const player = ruffle.createPlayer();
+    player.style.width = "800px";
+    player.style.height = "600px";
+    document.getElementById("stage").appendChild(player);
+    status("Downloading unkernel.swf (11 MB)...");
+    await player.ruffle().load({ url: "unkernel.swf" });
+    status("Booting Linux. Kernel messages appear as it goes; the shell prompt takes a few minutes.");
+  })().catch((e) => status("Failed to start: " + e));
+</script>
+</body>
+</html>

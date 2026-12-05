@@ -1,0 +1,3 @@
+[submodule "wasm2flash"]
+	path = wasm2flash
+	url = https://github.com/RoyWiggins/wasm2flash

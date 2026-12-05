@@ -1,0 +1,9 @@
+{
+  "private": true,
+  "type": "module",
+  "description": "unkernel (Linux on wasm) compiled to Flash for Ruffle",
+  "dependencies": {
+    "binaryen": "132.0.0",
+    "unkernel": "0.3.0-261202-b033dc7"
+  }
+}
