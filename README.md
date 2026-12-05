@@ -54,16 +54,18 @@ In native Ruffle desktop on a 2-core cloud VM, with software GL:
 
 | Milestone | Wall clock |
 |---|---|
-| First kernel message | ~70 s |
-| Kernel reaches `Run /init` | ~2 min (38 s of kernel time) |
-| Busybox shell prompt | ~3 min 15 s |
+| First kernel message | ~1 s |
+| Kernel reaches `Run /init` | ~8 s (7 s of kernel time) |
+| Busybox shell prompt | ~30 s |
 | A command like `uname -m` or `ls /` | 0.3–2 s |
 
-No Ruffle flags are needed. The first stretch of early boot runs as one long
-call, and the player shows nothing until it ends. After that, the kernel
-yields back to Flash every 60 ms of work (at its clock reads, task switches
-and idle waits), so the terminal updates live and the player stays
-responsive.
+No Ruffle flags are needed. The kernel yields back to Flash every 60 ms of
+work (at its clock reads, task switches and idle waits), so the terminal
+updates live and the player stays responsive.
+
+Most of the speed comes from one wasm2flash fix. Ruffle optimizes each method
+the first time it runs, and its dead-store pass took minutes on the kernel's
+largest methods. Before that fix, the prompt took 3 min 15 s.
 
 ## Building
 

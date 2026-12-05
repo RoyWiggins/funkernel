@@ -18,7 +18,7 @@
 <body>
 <header>
   <h1>funkernel</h1>
-  <p>A real Linux kernel (<a href="https://github.com/pithings/unkernel">unkernel</a>, Linux compiled to WebAssembly) converted to Flash AVM2 bytecode with <a href="https://github.com/RoyWiggins/wasm2flash">wasm2flash</a>, booting to a busybox shell inside <a href="https://ruffle.rs">Ruffle</a>. User programs are aarch64 binaries, emulated by the kernel, which is itself interpreted by Ruffle. It is very slow: expect a few minutes to reach the shell prompt.</p>
+  <p>A real Linux kernel (<a href="https://github.com/pithings/unkernel">unkernel</a>, Linux compiled to WebAssembly) converted to Flash AVM2 bytecode with <a href="https://github.com/RoyWiggins/wasm2flash">wasm2flash</a>, booting to a busybox shell inside <a href="https://ruffle.rs">Ruffle</a>. User programs are aarch64 binaries, emulated by the kernel, which is itself interpreted by Ruffle. It is slow: expect about half a minute to reach the shell prompt (measured in native Ruffle).</p>
 </header>
 <div id="stage"></div>
 <div id="status">Starting...</div>
@@ -53,7 +53,7 @@
     document.getElementById("stage").appendChild(player);
     status("Downloading unkernel.swf (11 MB)...");
     await player.ruffle().load({ url: "unkernel.swf" });
-    status("Booting Linux. Kernel messages appear as it goes; the shell prompt takes a few minutes.");
+    status("Booting Linux. Kernel messages appear as it goes; the shell prompt follows in about half a minute.");
   })().catch((e) => status("Failed to start: " + e));
 </script>
 </body>
