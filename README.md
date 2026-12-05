@@ -67,6 +67,14 @@ Most of the speed comes from one wasm2flash fix. Ruffle optimizes each method
 the first time it runs, and its dead-store pass took minutes on the kernel's
 largest methods. Before that fix, the prompt took 3 min 15 s.
 
+## Adobe Flash Player
+
+`unkernel.swf` also runs in Adobe Flash Player 32 (tested with the
+standalone debug projector). It's faster there: the shell prompt appears
+after about 8 s, and commands answer in about 0.3 s. The last Flash Player
+builds refuse to play content after 12 January 2021, so run them with a
+2020 clock, for example `faketime '2020-12-01' flashplayer unkernel.swf`.
+
 ## Building
 
 ```
