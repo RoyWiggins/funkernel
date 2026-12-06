@@ -22,7 +22,7 @@ and no CPU emulator. It starts in about a second.
   `__vfs_X` export, so std, wasi-libc and uutils all use `vfs.rs`. Only a
   few `flash.fb_*` imports are left for the host: terminal output, keys, the
   clock, waiting, fiber switching, and `fb_sys` for the host's system calls.
-- **Programs:** 57 utilities from [uutils coreutils](https://github.com/uutils/coreutils)
+- **Programs:** 56 utilities from [uutils coreutils](https://github.com/uutils/coreutils)
   (ls, cat, sort, cp, mv, rm, date, seq, wc, head, tail, sha256sum, factor, ...)
   plus grep, find, xargs, whoami, hostname, clear, uptime and sh.
 - **Shell:** pipes, redirections (`> >> < 2> 2>&1 &>`), `&& || ;`, quoting,
@@ -38,9 +38,11 @@ its in-memory tree:
 
 - **Files are the host's.** `vfs.rs` serves WASI from `fos.stat`, `list`,
   `read`, `write`, `mkdir`, `rename` and `remove` (`host.rs`). fos is
-  path-based and whole-file, so an open file is read on first use and
-  written back when its last fd closes; an existing file is rewritten in
-  place (truncate, then append), so its inode, mode and links survive.
+  1.1's descriptor calls (`open`, `pread`, `pwrite`, `ftruncate`,
+  `lstat`, `symlink`, `readlink`, `utimes`...) make an open file a host file
+  descriptor. With fos 1.0 (path-based, whole-file) an open file is read on
+  first use and written back when its last fd closes, rewritten in place
+  (truncate, then append) so its inode, mode and links survive.
   `/dev/null`, `/dev/tty`, `/dev/stdin` and the like stay flashbox's own.
 - **Anything flashbox doesn't have runs on the host**, on a pty of its own
   (`fos.ptyOpen`): vim, git, python3, top... flashbox relays keys and output
@@ -76,8 +78,8 @@ same host contract:
 ```sh
 node userland/host.mjs userland/build/async.wasm                  # interactive
 node userland/host.mjs userland/build/async.wasm --script 'ls -l\nseq 3 | tac\n'
-node userland/host.mjs userland/build/async.wasm --fos            # host mode, with a
-                                                                   # stand-in for fos in Node
+node userland/host.mjs userland/build/async.wasm --fos            # host mode, with a stand-in
+                                                                   # for fos 1.1 (--fos=1.0: 1.0)
 ```
 
 ## How the pieces fit
@@ -105,11 +107,13 @@ Two vendored crates carry small patches (see the comments marked
 ## Limits
 
 - Without a host, files live in memory and are gone on reload.
-- With a host, fos has no offsets: a file is read and written whole (up to
-  64 MB), and symlinks, hard links and timestamps go through `fos.exec`
-  (`ln`, `readlink`, `touch`). Offset reads and writes, `symlink`,
-  `readlink`, `utimes` and `truncate` in the fos patch would make this exact
-  and faster.
+- With fos 1.1 an open host file is a host file descriptor (`fos.open`,
+  `pread`, `pwrite`...), so programs move only the bytes they ask for. With
+  fos 1.0 (no offsets) a file is read and written whole (up to 64 MB), and
+  symlinks, hard links and timestamps go through `fos.exec` (`ln`,
+  `readlink`, `touch`).
+- uutils `dd` needs threads, which WASI lacks, so flashbox has no `dd` (in
+  Flash OS the host's runs).
 - A host command's piped or redirected output arrives when it exits; only a
   terminal end streams.
 - Programs run one at a time; a pipeline's stages run in turn, each buffering

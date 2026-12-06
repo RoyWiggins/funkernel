@@ -1220,7 +1220,7 @@ impl Shell {
                 data.extend(chunk);
             }
             let f = format!("{tag}.in");
-            if h::create(&f).and_then(|_| if data.is_empty() { Ok(()) } else { h::append(&f, &data) }).is_err() {
+            if h::create_file(&f).and_then(|_| if data.is_empty() { Ok(()) } else { h::append(&f, &data) }).is_err() {
                 eprintln!("sh: cannot write {f}");
                 return 126;
             }

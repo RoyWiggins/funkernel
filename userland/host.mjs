@@ -17,7 +17,8 @@ const SLICE_MS = 60;
 // --fos: emulate Flash OS's fos.* system calls with Node's fs and
 // child_process (pipes, not real ptys), to test host mode.
 // --ansi: report an ANSI terminal (as when embedded in Flash OS's terminal).
-const FOS = args.includes("--fos");
+const FOS = args.some((a) => a.startsWith("--fos"));
+const FOS_VERSION = args.includes("--fos=1.0") ? 1.0 : 1.1; // 1.1: descriptor calls
 const ANSI = args.includes("--ansi");
 
 const module = new WebAssembly.Module(fs.readFileSync(wasmPath));
@@ -35,7 +36,7 @@ function feedScript() {
   // type the next scripted line once the shell (or a program) waits for input
   if (script === null || keys.length) return;
   if (!script.length) {
-    process.stdout.write(`\n[host] script done after ${((Date.now() - t0) / 1000).toFixed(2)} s, ${spawns} programs\n`);
+    process.stdout.write(`\n[host] script done after ${((Date.now() - t0) / 1000).toFixed(2)} s, ${spawns} programs` + (FOS ? `, ${fosCalls} fos calls moving ${(fosBytes / 1048576).toFixed(1)} MB` : "") + "\n");
     process.exit(0);
   }
   const nl = script.indexOf("\n");
@@ -69,14 +70,50 @@ const fosHandles = new Map();
 let fosNext = 1, fosErr = "";
 function fos(op, a) {
   const b64 = (buf) => Buffer.from(buf).toString("base64");
+  const info = (m, l) => {
+    const t = l.isSymbolicLink() ? (m.isDirectory() ? "L" : "l") : m.isDirectory() ? "d" : m.isFile() ? "f" : "o";
+    const v = { type: t, size: m.size, mtime: m.mtimeMs / 1000, mode: m.mode & 0o7777 };
+    if (FOS_VERSION >= 1.1) Object.assign(v, { ino: m.ino, dev: m.dev, nlink: m.nlink, atime: m.atimeMs / 1000, ctime: m.ctimeMs / 1000 });
+    return v;
+  };
   const meta = (p) => {
     const l = fs.lstatSync(p);
     let m = l;
     try { m = fs.statSync(p); } catch {}
-    const t = l.isSymbolicLink() ? (m.isDirectory() ? "L" : "l") : m.isDirectory() ? "d" : m.isFile() ? "f" : "o";
-    return { type: t, size: m.size, mtime: m.mtimeMs / 1000, mode: m.mode & 0o7777 };
+    return info(m, l);
   };
+  const fileOf = (h) => { const f = fosHandles.get(h); if (!f || f.fd === undefined) throw Object.assign(new Error("bad handle"), { errno: -9 }); return f; };
+  if (FOS_VERSION < 1.1 && ["open", "pread", "pwrite", "fstat", "ftruncate", "fsync", "lstat", "truncate", "symlink", "link", "readlink", "utimes", "unlink", "rmdir"].includes(op))
+    throw new Error("unknown call fos." + op);
   switch (op) {
+    case "hello": return { version: FOS_VERSION, pid: process.pid };
+    case "open": {
+      const f = a[1] || "r", has = (c) => f.includes(c);
+      let fl = (has("r") && (has("w") || has("a"))) ? fs.constants.O_RDWR : (has("w") || has("a")) ? fs.constants.O_WRONLY : fs.constants.O_RDONLY;
+      if (has("a")) fl |= fs.constants.O_APPEND;
+      if (has("x")) fl |= fs.constants.O_CREAT | fs.constants.O_EXCL; else if (has("c")) fl |= fs.constants.O_CREAT;
+      if (has("t")) fl |= fs.constants.O_TRUNC;
+      fosHandles.set(fosNext, { fd: fs.openSync(a[0], fl), append: has("a") });
+      return fosNext++;
+    }
+    case "pread": { const f = fileOf(a[0]); const buf = Buffer.alloc(a[2]); const n = fs.readSync(f.fd, buf, 0, a[2], a[1]); return b64(buf.subarray(0, n)); }
+    case "pwrite": { const f = fileOf(a[0]); const d = Buffer.from(a[2], "base64"); fs.writeSync(f.fd, d, 0, d.length, f.append ? null : a[1]); return d.length; }
+    case "fstat": { const m = fs.fstatSync(fileOf(a[0]).fd); return info(m, m); }
+    case "ftruncate": fs.ftruncateSync(fileOf(a[0]).fd, a[1]); return true;
+    case "fsync": fs.fsyncSync(fileOf(a[0]).fd); return true;
+    case "lstat": { const l = fs.lstatSync(a[0]); return info(l, l); }
+    case "truncate": fs.truncateSync(a[0], a[1]); return true;
+    case "symlink": fs.symlinkSync(a[0], a[1]); return true;
+    case "link": fs.linkSync(a[0], a[1]); return true;
+    case "readlink": return fs.readlinkSync(a[0]);
+    case "utimes": {
+      const cur = fs.statSync(a[0]);
+      const t = (v, old) => v === null ? old / 1000 : v === "now" ? Date.now() / 1000 : v;
+      fs.utimesSync(a[0], t(a[1], cur.atimeMs), t(a[2], cur.mtimeMs));
+      return true;
+    }
+    case "unlink": fs.unlinkSync(a[0]); return true;
+    case "rmdir": fs.rmdirSync(a[0]); return true;
     case "cwd": return process.cwd();
     case "home": return os.homedir();
     case "getenv": return process.env[a[0]] ?? null;
@@ -89,7 +126,7 @@ function fos(op, a) {
       if (a[2]) fs.appendFileSync(a[0], d); else { fs.writeFileSync(a[0] + ".fos-tmp", d); fs.renameSync(a[0] + ".fos-tmp", a[0]); }
       return true;
     }
-    case "mkdir": fs.mkdirSync(a[0], { recursive: true }); return true;
+    case "mkdir": fs.mkdirSync(a[0], { recursive: a[1] !== false }); return true;
     case "rename": fs.renameSync(a[0], a[1]); return true;
     case "remove": fs.rmSync(a[0], { recursive: true }); return true;
     case "exec": {
@@ -115,11 +152,12 @@ function fos(op, a) {
     case "send": { const h = fosHandles.get(a[0]); h?.ch.stdin.write(Buffer.from(a[1], "base64")); return true; }
     case "status": { const h = fosHandles.get(a[0]); return h ? { open: true, exitCode: h.exit } : { open: false }; }
     case "ptyResize": return true;
-    case "close": fosHandles.delete(a[0]); return true;
+    case "close": { const f = fosHandles.get(a[0]); if (f?.fd !== undefined) fs.closeSync(f.fd); fosHandles.delete(a[0]); return true; }
     default: throw new Error("unknown call fos." + op);
   }
 }
 let sysReply = Buffer.alloc(0);
+let fosCalls = 0, fosBytes = 0; // reported at the end of a --script run
 
 const t0 = Date.now();
 const flash = {
@@ -130,6 +168,7 @@ const flash = {
     let r = null, e = null;
     try { r = fos(req.op, req.args); } catch (err) { e = `${err.message} (os error ${err.errno !== undefined ? -err.errno : 5})`; }
     sysReply = Buffer.from(JSON.stringify({ r, e }));
+    fosCalls++; fosBytes += sysReply.length + l;
     return sysReply.length;
   },
   fb_sys_read(dst) { u8().set(sysReply, dst); },

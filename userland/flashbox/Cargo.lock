@@ -565,7 +565,6 @@ dependencies = [
  "uu_cp",
  "uu_cut",
  "uu_date",
- "uu_dd",
  "uu_dirname",
  "uu_echo",
  "uu_expand",
@@ -2247,21 +2246,6 @@ dependencies = [
  "thiserror",
  "uucore",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "uu_dd"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "56eaf986c1206e4a05e3912198de4473dbb79458864740c0e4405b601deb7e9e"
-dependencies = [
- "clap",
- "fluent",
- "libc",
- "num-integer",
- "rustix",
- "thiserror",
- "uucore",
 ]
 
 [[package]]

@@ -440,21 +440,25 @@ impl State {
 
     /// Opens a path for the shell's redirections.
     pub fn open_path(&mut self, cwd: &str, path: &str, write: bool, append: bool) -> Result<Fd, i32> {
-        if self.host {
+        let abs_special;
+        let path = if self.host {
             let abs = crate::host::join(cwd, path);
             if !special(&abs) {
                 use crate::host;
                 match host::stat(&abs) {
                     Ok(st) if st.ft == FT_DIR => return Err(EISDIR),
-                    Ok(_) => {}
-                    Err(ENOENT) if write => host::create(&abs)?,
+                    Ok(_) | Err(ENOENT) => {}
                     Err(e) => return Err(e),
                 }
-                let f = host::HFile::new(abs, !write, write, append, write && !append);
+                let f = host::HFile::open(abs, !write, write && !append, append, write, false, write && !append)?;
                 return Ok(Fd::HFile(Rc::new(RefCell::new(f))));
             }
-            return self.open_path("/", &abs, write, append);
-        }
+            // /dev/null and friends: flashbox's own, below
+            abs_special = abs;
+            abs_special.as_str()
+        } else {
+            path
+        };
         let dir = self.resolve(ROOT, cwd, true).unwrap_or(ROOT);
         let ino = match self.resolve(dir, path, true) {
             Ok(i) => {
@@ -642,14 +646,14 @@ fn base_of(dirfd: i32, path: &str) -> Result<Base, i32> {
 
 unsafe fn write_hstat(buf: i32, path: &str, s: &crate::host::Stat, follow: bool) {
     bytes(buf, 64).fill(0);
-    put_u64(buf, 2);
-    put_u64(buf + 8, crate::host::ino_of(path));
+    put_u64(buf, s.dev);
+    put_u64(buf + 8, s.ino.unwrap_or_else(|| crate::host::ino_of(path)));
     put_u8(buf + 16, if s.link && !follow { FT_LINK } else { s.ft });
-    put_u64(buf + 24, 1);
+    put_u64(buf + 24, s.nlink);
     put_u64(buf + 32, s.size);
-    put_u64(buf + 40, s.mtime_ns);
+    put_u64(buf + 40, s.atime_ns);
     put_u64(buf + 48, s.mtime_ns);
-    put_u64(buf + 56, s.mtime_ns);
+    put_u64(buf + 56, s.ctime_ns);
 }
 
 // ---- read / write on an fd ----
@@ -900,10 +904,10 @@ wasi!(__vfs_fd_filestat_get(fd: i32, buf: i32) {
         },
         Ok(Fd::HFile(f)) => {
             let path = f.borrow().path.clone();
-            let size = f.borrow_mut().size();
-            match (crate::host::stat(&path), size) {
-                (Ok(mut h), Ok(sz)) => { h.size = sz; write_hstat(buf, &path, &h, true); 0 }
-                (Err(e), _) | (_, Err(e)) => e,
+            let st = f.borrow_mut().stat();
+            match st {
+                Ok(h) => { write_hstat(buf, &path, &h, true); 0 }
+                Err(e) => e,
             }
         }
         Ok(_) => {
@@ -932,9 +936,12 @@ wasi!(__vfs_fd_filestat_set_size(fd: i32, size: i64) {
         Err(e) => e,
     }
 });
-/// The mtime to set on a host file: Some(ns), or None for "now".
-fn host_mtime(mtim: i64, flags: i32) -> Option<u64> {
-    if flags & 8 != 0 || flags & 4 == 0 { None } else { Some(mtim as u64) }
+/// The times to set on a host file, from WASI's fst_flags
+/// (1 atime, 2 atime now, 4 mtime, 8 mtime now).
+fn host_times(atim: i64, mtim: i64, flags: i32) -> (crate::host::Time, crate::host::Time) {
+    use crate::host::Time;
+    let one = |set: i32, now: i32, v: i64| if flags & now != 0 { Time::Now } else if flags & set != 0 { Time::At(v as u64) } else { Time::Omit };
+    (one(1, 2, atim), one(4, 8, mtim))
 }
 
 fn set_times(ino: u32, atim: i64, mtim: i64, flags: i32) {
@@ -945,14 +952,17 @@ fn set_times(ino: u32, atim: i64, mtim: i64, flags: i32) {
     n.ctim = t;
 }
 wasi!(__vfs_fd_filestat_set_times(fd: i32, atim: i64, mtim: i64, flags: i32) {
-    let _ = atim;
     match st().fd(fd) {
         Ok(Fd::HFile(f)) => {
             let _ = f.borrow_mut().flush();
             let p = f.borrow().path.clone();
-            return ret(crate::host::set_mtime(&p, host_mtime(mtim, flags)));
+            let (at, mt) = host_times(atim, mtim, flags);
+            return ret(crate::host::set_times(&p, at, mt, true));
         }
-        Ok(Fd::HDir { path, .. }) => return ret(crate::host::set_mtime(&path, host_mtime(mtim, flags))),
+        Ok(Fd::HDir { path, .. }) => {
+            let (at, mt) = host_times(atim, mtim, flags);
+            return ret(crate::host::set_times(&path, at, mt, true));
+        }
         _ => {}
     }
     match st().fd(fd) {
@@ -1119,24 +1129,25 @@ wasi!(__vfs_path_open(dirfd: i32, dirflags: i32, path: i32, plen: i32, oflags: i
         Ok(Base::Host(abs)) => {
             use crate::host;
             let want_write = rights & RIGHT_FD_WRITE != 0;
+            let (creat, excl, trunc) = (oflags & 1 != 0, oflags & 4 != 0, oflags & 8 != 0);
+            let open_file = |abs: String| -> Result<Fd, i32> {
+                let append = fdflags & 1 != 0;
+                let f = host::HFile::open(abs, rights & RIGHT_FD_READ != 0, want_write && !append, want_write && append, creat, excl, trunc)?;
+                Ok(Fd::HFile(Rc::new(RefCell::new(f))))
+            };
             let f = match host::stat(&abs) {
                 Ok(h) => {
-                    if oflags & 1 != 0 && oflags & 4 != 0 { return EEXIST; }
+                    if creat && excl { return EEXIST; }
                     if h.ft == FT_DIR {
                         if want_write && oflags & 2 == 0 && rights & RIGHT_FD_READ == 0 { return EISDIR; }
                         Fd::HDir { path: abs, preopen: false }
                     } else if oflags & 2 != 0 {
                         return ENOTDIR;
                     } else {
-                        let f = host::HFile::new(abs, rights & RIGHT_FD_READ != 0, want_write, fdflags & 1 != 0, oflags & 8 != 0 && want_write);
-                        Fd::HFile(Rc::new(RefCell::new(f)))
+                        match open_file(abs) { Ok(f) => f, Err(e) => return e }
                     }
                 }
-                Err(ENOENT) if oflags & 1 != 0 => {
-                    if let Err(e) = host::create(&abs) { return e; }
-                    let f = host::HFile::new(abs, rights & RIGHT_FD_READ != 0, want_write, fdflags & 1 != 0, false);
-                    Fd::HFile(Rc::new(RefCell::new(f)))
-                }
+                Err(ENOENT) if creat => match open_file(abs) { Ok(f) => f, Err(e) => return e },
                 Err(e) => return e,
             };
             let fd = s.new_fd(f);
@@ -1209,10 +1220,14 @@ wasi!(__vfs_path_filestat_get(dirfd: i32, flags: i32, path: i32, plen: i32, buf:
     let s = st();
     let (dir, p) = match base_of(dirfd, &str_at(path, plen)) {
         Ok(Base::Mem(d, rp)) => (d, rp),
-        Ok(Base::Host(abs)) => return match crate::host::stat(&abs) {
-            Ok(h) => { write_hstat(buf, &abs, &h, flags & 1 != 0); 0 }
-            Err(e) => e,
-        },
+        Ok(Base::Host(abs)) => {
+            let follow = flags & 1 != 0;
+            let st = if follow { crate::host::stat(&abs) } else { crate::host::lstat(&abs) };
+            return match st {
+                Ok(h) => { write_hstat(buf, &abs, &h, follow); 0 }
+                Err(e) => e,
+            };
+        }
         Err(e) => return e,
     };
     if let Some(k) = std_stream(dir, &p) {
@@ -1227,7 +1242,10 @@ wasi!(__vfs_path_filestat_set_times(dirfd: i32, flags: i32, path: i32, plen: i32
     let s = st();
     let (dir, p) = match base_of(dirfd, &str_at(path, plen)) {
         Ok(Base::Mem(d, rp)) => (d, rp),
-        Ok(Base::Host(abs)) => return ret(crate::host::set_mtime(&abs, host_mtime(mtim, fst))),
+        Ok(Base::Host(abs)) => {
+            let (at, mt) = host_times(atim, mtim, fst);
+            return ret(crate::host::set_times(&abs, at, mt, flags & 1 != 0));
+        }
         Err(e) => return e,
     };
     match s.resolve(dir, &p, flags & 1 != 0) {

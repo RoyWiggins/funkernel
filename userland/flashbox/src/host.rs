@@ -3,9 +3,11 @@
 //! `flash.fb_sys` import. When there is no host (a plain Flash Player, a web
 //! page), `available()` is false and flashbox keeps its in-memory tree.
 //!
-//! fos's calls are path-based and whole-file (no offsets), so an open host
-//! file is read in full on first use and written back when its last fd closes
-//! (see `HFile`).
+//! fos 1.1 has descriptor calls (open, pread, pwrite, ftruncate, lstat,
+//! symlink, readlink, utimes...), and an open host file is a host file
+//! descriptor (see `HFile`). With an older fos (1.0: path-based, whole-file),
+//! an open file is read in full on first use and written back when its last
+//! fd closes, and links and timestamps go through `fos.exec`.
 
 use crate::vfs::{self, EEXIST, EINVAL, EISDIR, ENOENT, ENOTDIR, ENOTEMPTY};
 use base64::engine::general_purpose::STANDARD as B64;
@@ -38,6 +40,18 @@ pub fn call(op: &str, args: Value) -> Result<Value, String> {
         return Err(v["e"].as_str().unwrap_or("failed").to_string());
     }
     Ok(v["r"].take())
+}
+
+#[allow(static_mut_refs)]
+/// fos has the 1.1 descriptor calls.
+#[allow(static_mut_refs)]
+pub fn fd_api() -> bool {
+    static mut FD: Option<bool> = None;
+    unsafe {
+        *FD.get_or_insert_with(|| {
+            call("hello", json!([])).ok().and_then(|v| v["version"].as_f64()).map_or(false, |v| v >= 1.1 - 1e-9)
+        })
+    }
 }
 
 #[allow(static_mut_refs)]
@@ -120,10 +134,15 @@ pub fn parent(p: &str) -> String {
 
 // ---- metadata ----
 pub struct Stat {
-    pub ft: u8,      // WASI filetype of the target
+    pub ft: u8,      // WASI filetype (of the target, unless from lstat)
     pub link: bool,  // the path itself is a symlink
     pub size: u64,
     pub mtime_ns: u64,
+    pub atime_ns: u64,
+    pub ctime_ns: u64,
+    pub ino: Option<u64>,
+    pub dev: u64,
+    pub nlink: u64,
 }
 
 pub fn stat(path: &str) -> Result<Stat, i32> {
@@ -131,17 +150,35 @@ pub fn stat(path: &str) -> Result<Stat, i32> {
     Ok(stat_of(&v))
 }
 
+/// The path itself (a symlink is reported as one); `stat` with fos 1.0.
+pub fn lstat(path: &str) -> Result<Stat, i32> {
+    if !fd_api() {
+        return stat(path);
+    }
+    let v = call("lstat", json!([path])).map_err(err)?;
+    Ok(stat_of(&v))
+}
+
 fn stat_of(v: &Value) -> Stat {
     let t = v["type"].as_str().unwrap_or("o");
+    let ns = |k: &str| (v[k].as_f64().unwrap_or(0.0) * 1e9) as u64;
+    let mtime_ns = ns("mtime");
     Stat {
         ft: match t {
             "d" | "L" => 3,
-            "f" | "l" => 4,
+            "f" => 4,
+            "l" if fd_api() => 7, // lstat: the link itself
+            "l" => 4,
             _ => 2,
         },
         link: t == "l" || t == "L",
         size: v["size"].as_f64().unwrap_or(0.0) as u64,
-        mtime_ns: (v["mtime"].as_f64().unwrap_or(0.0) * 1e9) as u64,
+        mtime_ns,
+        atime_ns: if v["atime"].is_number() { ns("atime") } else { mtime_ns },
+        ctime_ns: if v["ctime"].is_number() { ns("ctime") } else { mtime_ns },
+        ino: v["ino"].as_f64().map(|i| i as u64),
+        dev: v["dev"].as_f64().map_or(2, |d| d as u64),
+        nlink: v["nlink"].as_f64().map_or(1, |n| n as u64),
     }
 }
 
@@ -192,7 +229,7 @@ fn write_raw(path: &str, data: &[u8], append: bool) -> Result<(), i32> {
 }
 
 /// Creates an empty file (fails if `path` names a directory).
-pub fn create(path: &str) -> Result<(), i32> {
+pub fn create_file(path: &str) -> Result<(), i32> {
     write_raw(path, b"", true)
 }
 
@@ -235,7 +272,14 @@ pub fn errno_from_shell(msg: &str) -> i32 {
     }
 }
 
+fn done(r: Result<Value, String>) -> Result<(), i32> {
+    r.map(|_| ()).map_err(err)
+}
+
 pub fn mkdir(path: &str) -> Result<(), i32> {
+    if fd_api() {
+        return done(call("mkdir", json!([path, false])));
+    }
     if stat(path).is_ok() {
         return Err(EEXIST);
     }
@@ -248,6 +292,9 @@ pub fn mkdir(path: &str) -> Result<(), i32> {
 }
 
 pub fn unlink(path: &str) -> Result<(), i32> {
+    if fd_api() {
+        return done(call("unlink", json!([path])));
+    }
     let s = stat(path)?;
     if s.ft == 3 && !s.link {
         return Err(EISDIR);
@@ -256,6 +303,9 @@ pub fn unlink(path: &str) -> Result<(), i32> {
 }
 
 pub fn rmdir(path: &str) -> Result<(), i32> {
+    if fd_api() {
+        return done(call("rmdir", json!([path])));
+    }
     let s = stat(path)?;
     if s.ft != 3 || s.link {
         return Err(ENOTDIR);
@@ -290,19 +340,53 @@ fn shell_op(cmd: String) -> Result<(), i32> {
 }
 
 pub fn symlink(target: &str, path: &str) -> Result<(), i32> {
+    if fd_api() {
+        return done(call("symlink", json!([target, path])));
+    }
     shell_op(format!("ln -s -- {} {}", shq(target), shq(path)))
 }
 pub fn hardlink(from: &str, to: &str) -> Result<(), i32> {
+    if fd_api() {
+        return done(call("link", json!([from, to])));
+    }
     shell_op(format!("ln -- {} {}", shq(from), shq(to)))
 }
 pub fn readlink(path: &str) -> Result<String, i32> {
+    if fd_api() {
+        return call("readlink", json!([path])).map(|v| v.as_str().unwrap_or("").to_string()).map_err(err);
+    }
     let (code, out, _) = exec(&format!("readlink -- {}", shq(path)), 10_000)?;
     if code != 0 {
         return Err(EINVAL);
     }
     Ok(out.trim_end_matches('\n').to_string())
 }
-pub fn set_mtime(path: &str, ns: Option<u64>) -> Result<(), i32> {
+/// A timestamp to set: leave it, now, or nanoseconds since the epoch.
+#[derive(Clone, Copy)]
+pub enum Time {
+    Omit,
+    Now,
+    At(u64),
+}
+
+/// Sets a path's access and modification times.
+pub fn set_times(path: &str, atime: Time, mtime: Time, follow: bool) -> Result<(), i32> {
+    if fd_api() {
+        let j = |t: Time| match t {
+            Time::Omit => Value::Null,
+            Time::Now => json!("now"),
+            Time::At(ns) => json!(ns as f64 / 1e9),
+        };
+        return done(call("utimes", json!([path, j(atime), j(mtime), !follow])));
+    }
+    match mtime {
+        Time::Omit => Ok(()),
+        Time::Now => set_mtime(path, None),
+        Time::At(ns) => set_mtime(path, Some(ns)),
+    }
+}
+
+fn set_mtime(path: &str, ns: Option<u64>) -> Result<(), i32> {
     let when = match ns {
         Some(ns) => format!("-d @{}.{:09}", ns / 1_000_000_000, ns % 1_000_000_000),
         None => String::new(),
@@ -337,22 +421,60 @@ pub fn close(h: i32) {
 
 // ---- open files ----
 
-/// An open host file. Contents load on first use; changes are written back
-/// when the last fd sharing it goes away (or on fsync).
+/// An open host file. With fos 1.1 it is a host file descriptor: reads and
+/// writes go to pread/pwrite at the offset, and dropping the last fd closes
+/// it. With fos 1.0 the contents load on first use and changes are written
+/// back when the last fd sharing it goes away (or on fsync).
 pub struct HFile {
     pub path: String,
+    h: Option<i32>,
     data: Option<Vec<u8>>,
     pub pos: u64,
     pub read: bool,
     pub write: bool,
     pub append: bool,
     dirty: bool,
-    pending: Vec<u8>, // appended bytes not yet written
+    pending: Vec<u8>, // (1.0) appended bytes not yet written
 }
 
 impl HFile {
-    pub fn new(path: String, read: bool, write: bool, append: bool, truncate: bool) -> HFile {
-        HFile { path, data: if truncate { Some(vec![]) } else { None }, pos: 0, read, write, append, dirty: truncate, pending: vec![] }
+    /// Opens (or creates) `path`. `create`/`excl`/`trunc` are O_CREAT,
+    /// O_EXCL and O_TRUNC.
+    pub fn open(path: String, read: bool, write: bool, append: bool, create: bool, excl: bool, trunc: bool) -> Result<HFile, i32> {
+        let mut f = HFile { path, h: None, data: None, pos: 0, read, write, append, dirty: false, pending: vec![] };
+        if fd_api() {
+            let mut flags = String::new();
+            if read || (!write && !append) {
+                flags.push('r');
+            }
+            if append {
+                flags.push('a');
+            } else if write {
+                flags.push('w');
+            }
+            if excl {
+                flags.push('x');
+            } else if create {
+                flags.push('c');
+            }
+            if trunc && (write || append) {
+                flags.push('t');
+            }
+            let h = call("open", json!([f.path, flags])).map_err(err)?;
+            f.h = Some(h.as_f64().unwrap_or(0.0) as i32);
+            return Ok(f);
+        }
+        match stat(&f.path) {
+            Ok(_) if create && excl => return Err(EEXIST),
+            Ok(_) => {}
+            Err(ENOENT) if create => create_file(&f.path)?,
+            Err(e) => return Err(e),
+        }
+        if trunc && write {
+            f.data = Some(vec![]);
+            f.dirty = true;
+        }
+        Ok(f)
     }
     fn load(&mut self) -> Result<&mut Vec<u8>, i32> {
         if self.data.is_none() {
@@ -363,28 +485,56 @@ impl HFile {
         Ok(self.data.as_mut().unwrap())
     }
     pub fn size(&mut self) -> Result<u64, i32> {
+        if let Some(h) = self.h {
+            return Ok(self.fstat(h)?.size);
+        }
         match &self.data {
             Some(d) => Ok(d.len() as u64),
             None => Ok(stat(&self.path)?.size + self.pending.len() as u64),
         }
     }
+    fn fstat(&self, h: i32) -> Result<Stat, i32> {
+        call("fstat", json!([h])).map(|v| stat_of(&v)).map_err(err)
+    }
+    /// Metadata of the open file.
+    pub fn stat(&mut self) -> Result<Stat, i32> {
+        if let Some(h) = self.h {
+            return self.fstat(h);
+        }
+        let mut st = stat(&self.path)?;
+        st.size = self.size()?;
+        Ok(st)
+    }
     pub fn read_at(&mut self, at: Option<u64>, max: usize) -> Result<Vec<u8>, i32> {
         if !self.read {
             return Err(vfs::EBADF);
         }
-        let start = at.unwrap_or(self.pos) as usize;
-        let d = self.load()?;
-        let a = start.min(d.len());
-        let b = (a + max).min(d.len());
-        let out = d[a..b].to_vec();
+        let start = at.unwrap_or(self.pos);
+        let out = if let Some(h) = self.h {
+            let v = call("pread", json!([h, start as f64, max])).map_err(err)?;
+            B64.decode(v.as_str().unwrap_or("")).map_err(|_| vfs::EIO)?
+        } else {
+            let d = self.load()?;
+            let a = (start as usize).min(d.len());
+            let b = (a + max).min(d.len());
+            d[a..b].to_vec()
+        };
         if at.is_none() {
-            self.pos = b as u64;
+            self.pos = start + out.len() as u64;
         }
         Ok(out)
     }
     pub fn write_at(&mut self, at: Option<u64>, buf: &[u8]) -> Result<usize, i32> {
-        if !self.write {
+        if !self.write && !self.append {
             return Err(vfs::EBADF);
+        }
+        if let Some(h) = self.h {
+            let start = at.unwrap_or(self.pos);
+            call("pwrite", json!([h, start as f64, B64.encode(buf)])).map_err(err)?;
+            if at.is_none() {
+                self.pos = if self.append { self.fstat(h).map(|s| s.size).unwrap_or(start) } else { start + buf.len() as u64 };
+            }
+            return Ok(buf.len());
         }
         if self.append && at.is_none() {
             if let Some(d) = &mut self.data {
@@ -423,12 +573,18 @@ impl HFile {
         Ok(self.pos)
     }
     pub fn truncate(&mut self, size: u64) -> Result<(), i32> {
+        if let Some(h) = self.h {
+            return done(call("ftruncate", json!([h, size as f64])));
+        }
         let d = self.load()?;
         d.resize(size as usize, 0);
         self.dirty = true;
         Ok(())
     }
     pub fn flush(&mut self) -> Result<(), i32> {
+        if let Some(h) = self.h {
+            return done(call("fsync", json!([h])));
+        }
         if self.dirty {
             replace(&self.path, self.data.as_deref().unwrap_or(&[]))?;
             self.dirty = false;
@@ -443,7 +599,12 @@ impl HFile {
 
 impl Drop for HFile {
     fn drop(&mut self) {
-        let _ = self.flush();
+        match self.h {
+            Some(h) => close(h),
+            None => {
+                let _ = self.flush();
+            }
+        }
     }
 }
 

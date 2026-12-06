@@ -24,7 +24,7 @@ macro_rules! uutils {
 
 uutils! {
     "base64" => uu_base64, "basename" => uu_basename, "cat" => uu_cat, "cksum" => uu_cksum,
-    "comm" => uu_comm, "cp" => uu_cp, "cut" => uu_cut, "date" => uu_date, "dd" => uu_dd,
+    "comm" => uu_comm, "cp" => uu_cp, "cut" => uu_cut, "date" => uu_date,
     "dirname" => uu_dirname, "echo" => uu_echo, "expand" => uu_expand, "expr" => uu_expr,
     "factor" => uu_factor, "false" => uu_false, "fmt" => uu_fmt, "fold" => uu_fold,
     "head" => uu_head, "join" => uu_join, "ln" => uu_ln, "ls" => uu_ls, "md5sum" => uu_md5sum,
