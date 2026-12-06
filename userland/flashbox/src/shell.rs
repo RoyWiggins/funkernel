@@ -1728,6 +1728,10 @@ impl Shell {
                 vfs::term_write(b"\n");
             }
             if let Some(c) = self.exit.take() {
+                // Run by Flash OS's terminal, the window is the session: exit ends it (and closes the window)
+                if vfs::st().host {
+                    std::process::exit(c);
+                }
                 vfs::term_write(format!("[exit {c}: this is the only shell, so here is a fresh prompt]\n").as_bytes());
                 self.last = c;
             }
