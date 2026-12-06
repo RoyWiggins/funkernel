@@ -6,6 +6,8 @@ license = "MIT"
 description = "A small Unix userland (shell, uutils, in-memory filesystem) compiled to wasm for wasm2flash"
 
 [dependencies]
+serde_json = "1"
+base64 = "0.22"
 uucore = "=0.13.0"
 regex = { version = "1", default-features = false, features = ["std", "unicode-perl"] }
 uu_base64 = "=0.13.0"

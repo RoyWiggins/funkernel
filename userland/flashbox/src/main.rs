@@ -1,6 +1,7 @@
 //! flashbox: a small Unix userland for Flash. See vfs.rs for how the
 //! WASI layer works and shell.rs for the shell.
 
+mod host;
 mod progs;
 mod seed;
 mod shell;
@@ -18,9 +19,23 @@ fn main() {
         eprintln!("panic: {info}");
         std::process::exit(101);
     }));
-    let _ = std::env::set_current_dir(seed::HOME);
-    if let Ok(m) = std::fs::read_to_string("/etc/motd") {
-        print!("{m}\n");
+    if vfs::st().host {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+        let _ = std::env::set_current_dir(&home);
+        // the embedding terminal may ask for a starting folder ("Terminal Here")
+        if let Ok(serde_json::Value::String(d)) = host::call("flashbox_cwd", serde_json::json!([])) {
+            if !d.is_empty() {
+                let _ = std::env::set_current_dir(d);
+            }
+        }
+        let uname = host::exec("uname -sr", 5000).map(|r| r.1.trim().to_string()).unwrap_or_default();
+        println!("flashbox on {uname}: the shell and {} utilities run in Flash; anything else", progs::names().count());
+        println!("runs on the host. Your files are the host's. Type `help` for more.\n");
+    } else {
+        let _ = std::env::set_current_dir(seed::HOME);
+        if let Ok(m) = std::fs::read_to_string("/etc/motd") {
+            print!("{m}\n");
+        }
     }
     shell::Shell::new(vec!["sh".into()], true).interactive_loop();
 }

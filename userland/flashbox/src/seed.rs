@@ -3,7 +3,6 @@
 use crate::vfs::{Dev, Node, State, ROOT};
 
 pub const HOME: &str = "/home/user";
-pub const COLUMNS: usize = 96;
 
 const MOTD: &str = "\
 Welcome to flashbox: a Unix userland running in Flash.
@@ -36,12 +35,29 @@ done
 ";
 
 pub fn populate(s: &mut State) {
-    for d in ["bin", "dev", "etc", "home/user", "tmp", "usr/share/doc", "var/log"] {
-        s.mkdir_p(d);
-    }
+    s.mkdir_p("dev");
     let dev = s.resolve(ROOT, "dev", true).unwrap();
     for (name, d) in [("null", Dev::Null), ("zero", Dev::Zero), ("urandom", Dev::Random), ("random", Dev::Random), ("tty", Dev::Tty)] {
         s.create_at(dev, name, Node::Dev(d)).unwrap();
+    }
+    if s.host {
+        // The host's files and environment; only /dev stays in memory.
+        let (cols, rows, ansi) = crate::host::term_info();
+        s.env = crate::host::environment()
+            .into_iter()
+            .filter(|e| !e.starts_with("COLUMNS=") && !e.starts_with("LINES=") && !e.starts_with("TERM=") && !e.starts_with("PWD=") && !e.starts_with("OLDPWD="))
+            .collect();
+        s.env.push(format!("TERM={}", if ansi { "xterm-256color" } else { "dumb" }));
+        s.env.push(format!("COLUMNS={cols}"));
+        s.env.push(format!("LINES={rows}"));
+        s.env.push("FLASHBOX=1".into());
+        if !s.env.iter().any(|e| e.starts_with("HOME=")) {
+            s.env.push("HOME=/".into());
+        }
+        return;
+    }
+    for d in ["bin", "etc", "home/user", "tmp", "usr/share/doc", "var/log"] {
+        s.mkdir_p(d);
     }
     let bin = s.resolve(ROOT, "bin", true).unwrap();
     for name in crate::progs::names() {
@@ -60,6 +76,7 @@ pub fn populate(s: &mut State) {
     for (p, c) in files {
         s.write_file(p, c.as_bytes()).unwrap();
     }
+    let (cols, rows, ansi) = crate::host::term_info();
     s.env = vec![
         format!("HOME={HOME}"),
         "PATH=/bin".into(),
@@ -67,9 +84,9 @@ pub fn populate(s: &mut State) {
         "LOGNAME=user".into(),
         "SHELL=/bin/sh".into(),
         "HOSTNAME=flash".into(),
-        "TERM=dumb".into(),
-        format!("COLUMNS={COLUMNS}"),
-        "LINES=36".into(),
+        format!("TERM={}", if ansi { "xterm-256color" } else { "dumb" }),
+        format!("COLUMNS={cols}"),
+        format!("LINES={rows}"),
         "LANG=C.UTF-8".into(),
         "TZ=UTC".into(),
         format!("PWD={HOME}"),

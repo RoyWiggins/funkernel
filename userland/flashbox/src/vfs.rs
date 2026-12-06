@@ -31,10 +31,33 @@ extern "C" {
     fn fb_interrupted() -> i32;
 }
 
+/// Raw bytes to the terminal.
 pub fn host_write(b: &[u8]) {
     if !b.is_empty() {
         unsafe { fb_write(b.as_ptr(), b.len()) }
     }
+}
+
+/// Program output to the terminal: on an ANSI terminal, LF becomes CR LF
+/// (what a pty's onlcr does).
+pub fn term_write(b: &[u8]) {
+    if st().ansi && b.contains(&b'\n') {
+        let mut v = Vec::with_capacity(b.len() + 16);
+        for &c in b {
+            if c == b'\n' {
+                v.push(b'\r');
+            }
+            v.push(c);
+        }
+        host_write(&v);
+    } else {
+        host_write(b);
+    }
+}
+
+/// Erases the character before the cursor.
+pub fn term_erase() {
+    host_write(if st().ansi { b"\x08 \x08" } else { b"\x08" });
 }
 pub fn now_ms() -> f64 {
     unsafe { fb_now() }
@@ -54,6 +77,7 @@ fn now_ns() -> u64 {
 
 // ---- errno ----
 pub const ESUCCESS: i32 = 0;
+pub const EIO: i32 = 29;
 pub const EBADF: i32 = 8;
 pub const EEXIST: i32 = 20;
 pub const EINVAL: i32 = 28;
@@ -138,6 +162,38 @@ pub enum Fd {
     PipeW(PipeRef),
     File { ino: u32, pos: u64, append: bool, read: bool, write: bool },
     Dir { ino: u32, preopen: bool },
+    /// A host file (host mode); dups share it, the last one writes it back.
+    HFile(Rc<RefCell<crate::host::HFile>>),
+    /// A host directory (host mode).
+    HDir { path: String, preopen: bool },
+}
+
+/// Where a path-based call starts.
+enum Base {
+    /// In memory: resolve this path from this directory.
+    Mem(u32, String),
+    Host(String),
+}
+
+/// /dev/stdin, /dev/stdout, /dev/stderr (from the root): their fd.
+fn std_stream(dir: u32, p: &str) -> Option<i32> {
+    if dir != ROOT {
+        return None;
+    }
+    match p.trim_start_matches('/') {
+        "dev/stdin" | "dev/fd/0" => Some(0),
+        "dev/stdout" | "dev/fd/1" => Some(1),
+        "dev/stderr" | "dev/fd/2" => Some(2),
+        _ => None,
+    }
+}
+
+/// Host paths flashbox serves itself, even in host mode.
+fn special(abs: &str) -> bool {
+    // (/dev/fd on the host would be the player's own fds)
+    matches!(abs, "/dev/null" | "/dev/zero" | "/dev/urandom" | "/dev/random" | "/dev/tty" | "/dev/stdin" | "/dev/stdout" | "/dev/stderr")
+        || abs == "/dev/fd"
+        || abs.starts_with("/dev/fd/")
 }
 
 pub struct State {
@@ -149,6 +205,10 @@ pub struct State {
     /// Completed tty input lines not yet read.
     tty_ready: VecDeque<u8>,
     rng: u64,
+    /// Files are the host's (through fos), not the in-memory tree.
+    pub host: bool,
+    /// The terminal understands ANSI escapes (and wants CR LF).
+    pub ansi: bool,
 }
 
 pub const ROOT: u32 = 1;
@@ -168,13 +228,22 @@ impl State {
     fn new() -> State {
         let t = now_ns();
         let root = Inode { node: Node::Dir(BTreeMap::new()), parent: ROOT, nlink: 2, atim: t, mtim: t, ctim: t };
+        let host = crate::host::available();
+        let (_, _, ansi) = crate::host::term_info();
         let mut s = State {
             inodes: vec![None, Some(root)],
-            fds: vec![Some(Fd::Tty), Some(Fd::Tty), Some(Fd::Tty), Some(Fd::Dir { ino: ROOT, preopen: true })],
+            fds: vec![
+                Some(Fd::Tty),
+                Some(Fd::Tty),
+                Some(Fd::Tty),
+                Some(if host { Fd::HDir { path: "/".into(), preopen: true } } else { Fd::Dir { ino: ROOT, preopen: true } }),
+            ],
             env: vec![],
             intr: false,
             tty_ready: VecDeque::new(),
             rng: t | 1,
+            host,
+            ansi,
         };
         crate::seed::populate(&mut s);
         s
@@ -371,6 +440,21 @@ impl State {
 
     /// Opens a path for the shell's redirections.
     pub fn open_path(&mut self, cwd: &str, path: &str, write: bool, append: bool) -> Result<Fd, i32> {
+        if self.host {
+            let abs = crate::host::join(cwd, path);
+            if !special(&abs) {
+                use crate::host;
+                match host::stat(&abs) {
+                    Ok(st) if st.ft == FT_DIR => return Err(EISDIR),
+                    Ok(_) => {}
+                    Err(ENOENT) if write => host::create(&abs)?,
+                    Err(e) => return Err(e),
+                }
+                let f = host::HFile::new(abs, !write, write, append, write && !append);
+                return Ok(Fd::HFile(Rc::new(RefCell::new(f))));
+            }
+            return self.open_path("/", &abs, write, append);
+        }
         let dir = self.resolve(ROOT, cwd, true).unwrap_or(ROOT);
         let ino = match self.resolve(dir, path, true) {
             Ok(i) => {
@@ -420,6 +504,12 @@ pub fn get_key() -> Option<u8> {
     }
 }
 
+/// A queued key byte, without waiting.
+pub fn key_now() -> Option<u8> {
+    let k = unsafe { fb_read_key() };
+    if k >= 0 { Some(k as u8) } else { None }
+}
+
 /// Cooked-mode read: echoes, handles backspace, returns whole lines.
 fn tty_read(max: usize) -> Vec<u8> {
     loop {
@@ -431,12 +521,12 @@ fn tty_read(max: usize) -> Vec<u8> {
         let mut line: Vec<u8> = vec![];
         loop {
             let Some(k) = get_key() else {
-                host_write(b"^C\n");
+                term_write(b"^C\n");
                 return vec![];
             };
             match k {
                 b'\r' | b'\n' => {
-                    host_write(b"\n");
+                    term_write(b"\n");
                     line.push(b'\n');
                     break;
                 }
@@ -448,7 +538,7 @@ fn tty_read(max: usize) -> Vec<u8> {
                 }
                 8 | 127 => {
                     if line.pop().is_some() {
-                        host_write(b"\x08");
+                        term_erase();
                     }
                 }
                 27 => {
@@ -471,7 +561,7 @@ fn tty_write(b: &[u8]) -> Result<usize, i32> {
     if poll_intr() {
         return Err(EPIPE);
     }
-    host_write(b);
+    term_write(b);
     yield_now();
     Ok(b.len())
 }
@@ -533,8 +623,37 @@ fn dir_of(fd: i32) -> Result<u32, i32> {
     }
 }
 
+/// Where `path` (relative to `dirfd`) lives: the in-memory tree (with the
+/// directory to resolve it from) or the host (as an absolute path).
+fn base_of(dirfd: i32, path: &str) -> Result<Base, i32> {
+    match st().fd(dirfd)? {
+        Fd::Dir { ino, .. } => Ok(Base::Mem(ino, path.to_string())),
+        Fd::HDir { path: dir, .. } => {
+            let abs = crate::host::join(&dir, path);
+            if special(&abs) {
+                Ok(Base::Mem(ROOT, abs))
+            } else {
+                Ok(Base::Host(abs))
+            }
+        }
+        _ => Err(ENOTDIR),
+    }
+}
+
+unsafe fn write_hstat(buf: i32, path: &str, s: &crate::host::Stat, follow: bool) {
+    bytes(buf, 64).fill(0);
+    put_u64(buf, 2);
+    put_u64(buf + 8, crate::host::ino_of(path));
+    put_u8(buf + 16, if s.link && !follow { FT_LINK } else { s.ft });
+    put_u64(buf + 24, 1);
+    put_u64(buf + 32, s.size);
+    put_u64(buf + 40, s.mtime_ns);
+    put_u64(buf + 48, s.mtime_ns);
+    put_u64(buf + 56, s.mtime_ns);
+}
+
 // ---- read / write on an fd ----
-fn read_fd(fd: i32, max: usize, at: Option<u64>) -> Result<Vec<u8>, i32> {
+pub fn read_fd(fd: i32, max: usize, at: Option<u64>) -> Result<Vec<u8>, i32> {
     let s = st();
     match s.fd(fd)? {
         Fd::Tty => {
@@ -552,7 +671,14 @@ fn read_fd(fd: i32, max: usize, at: Option<u64>) -> Result<Vec<u8>, i32> {
             Ok(p.buf.drain(..n).collect())
         }
         Fd::PipeW(_) => Err(EBADF),
-        Fd::Dir { .. } => Err(EISDIR),
+        Fd::Dir { .. } | Fd::HDir { .. } => Err(EISDIR),
+        Fd::HFile(f) => {
+            if s.intr {
+                return Ok(vec![]);
+            }
+            let r = f.borrow_mut().read_at(at, max);
+            r
+        }
         Fd::File { ino, pos, read, .. } => {
             if !read {
                 return Err(EBADF);
@@ -583,7 +709,7 @@ fn read_fd(fd: i32, max: usize, at: Option<u64>) -> Result<Vec<u8>, i32> {
     }
 }
 
-fn write_fd(fd: i32, data: &[u8], at: Option<u64>) -> Result<usize, i32> {
+pub fn write_fd(fd: i32, data: &[u8], at: Option<u64>) -> Result<usize, i32> {
     let s = st();
     match s.fd(fd)? {
         Fd::Tty => tty_write(data),
@@ -601,7 +727,14 @@ fn write_fd(fd: i32, data: &[u8], at: Option<u64>) -> Result<usize, i32> {
             Ok(data.len())
         }
         Fd::PipeR(_) => Err(EBADF),
-        Fd::Dir { .. } => Err(EISDIR),
+        Fd::Dir { .. } | Fd::HDir { .. } => Err(EISDIR),
+        Fd::HFile(f) => {
+            if poll_intr() {
+                return Err(EPIPE);
+            }
+            let r = f.borrow_mut().write_at(at, data);
+            r
+        }
         Fd::File { ino, pos, append, write, .. } => {
             if !write {
                 return Err(EBADF);
@@ -705,7 +838,7 @@ pub unsafe extern "C" fn __vfs_proc_exit(code: i32) {
 
 wasi!(__vfs_fd_prestat_get(fd: i32, buf: i32) {
     match st().fd(fd) {
-        Ok(Fd::Dir { preopen: true, .. }) => {
+        Ok(Fd::Dir { preopen: true, .. }) | Ok(Fd::HDir { preopen: true, .. }) => {
             put_u32(buf, 0);
             put_u32(buf + 4, 1);
             0
@@ -715,7 +848,7 @@ wasi!(__vfs_fd_prestat_get(fd: i32, buf: i32) {
 });
 wasi!(__vfs_fd_prestat_dir_name(fd: i32, path: i32, len: i32) {
     match st().fd(fd) {
-        Ok(Fd::Dir { preopen: true, .. }) if len >= 1 => {
+        Ok(Fd::Dir { preopen: true, .. }) | Ok(Fd::HDir { preopen: true, .. }) if len >= 1 => {
             put_u8(path, b'/');
             0
         }
@@ -728,7 +861,8 @@ wasi!(__vfs_fd_fdstat_get(fd: i32, buf: i32) {
     let (ft, flags, rights) = match &f {
         Fd::Tty => (FT_CHAR, 0u16, RIGHTS_ALL & !(RIGHT_FD_SEEK | RIGHT_FD_TELL)),
         Fd::PipeR(_) | Fd::PipeW(_) => (0, 0, RIGHTS_ALL & !(RIGHT_FD_SEEK | RIGHT_FD_TELL)),
-        Fd::Dir { .. } => (FT_DIR, 0, RIGHTS_ALL),
+        Fd::Dir { .. } | Fd::HDir { .. } => (FT_DIR, 0, RIGHTS_ALL),
+        Fd::HFile(f) => (FT_FILE, if f.borrow().append { 1 } else { 0 }, RIGHTS_ALL),
         Fd::File { ino, append, .. } => {
             let n = s.ino(*ino);
             if let Node::Dev(Dev::Tty) = n.node {
@@ -746,8 +880,10 @@ wasi!(__vfs_fd_fdstat_get(fd: i32, buf: i32) {
     0
 });
 wasi!(__vfs_fd_fdstat_set_flags(fd: i32, flags: i32) {
-    if let Some(Some(Fd::File { append, .. })) = st().fds.get_mut(fd as usize) {
-        *append = flags & 1 != 0;
+    match st().fds.get_mut(fd as usize) {
+        Some(Some(Fd::File { append, .. })) => *append = flags & 1 != 0,
+        Some(Some(Fd::HFile(f))) => f.borrow_mut().append = flags & 1 != 0,
+        _ => {}
     }
     0
 });
@@ -757,6 +893,18 @@ wasi!(__vfs_fd_filestat_get(fd: i32, buf: i32) {
         Ok(Fd::File { ino, .. }) | Ok(Fd::Dir { ino, .. }) => {
             write_filestat(buf, ino, s.ino(ino));
             0
+        }
+        Ok(Fd::HDir { path, .. }) => match crate::host::stat(&path) {
+            Ok(h) => { write_hstat(buf, &path, &h, true); 0 }
+            Err(e) => e,
+        },
+        Ok(Fd::HFile(f)) => {
+            let path = f.borrow().path.clone();
+            let size = f.borrow_mut().size();
+            match (crate::host::stat(&path), size) {
+                (Ok(mut h), Ok(sz)) => { h.size = sz; write_hstat(buf, &path, &h, true); 0 }
+                (Err(e), _) | (_, Err(e)) => e,
+            }
         }
         Ok(_) => {
             bytes(buf, 64).fill(0);
@@ -769,6 +917,9 @@ wasi!(__vfs_fd_filestat_get(fd: i32, buf: i32) {
 });
 wasi!(__vfs_fd_filestat_set_size(fd: i32, size: i64) {
     let s = st();
+    if let Ok(Fd::HFile(f)) = s.fd(fd) {
+        return ret(f.borrow_mut().truncate(size as u64));
+    }
     match s.fd(fd) {
         Ok(Fd::File { ino, .. }) => {
             if let Node::File(d) = &mut s.ino_mut(ino).node {
@@ -781,6 +932,11 @@ wasi!(__vfs_fd_filestat_set_size(fd: i32, size: i64) {
         Err(e) => e,
     }
 });
+/// The mtime to set on a host file: Some(ns), or None for "now".
+fn host_mtime(mtim: i64, flags: i32) -> Option<u64> {
+    if flags & 8 != 0 || flags & 4 == 0 { None } else { Some(mtim as u64) }
+}
+
 fn set_times(ino: u32, atim: i64, mtim: i64, flags: i32) {
     let t = now_ns();
     let n = st().ino_mut(ino);
@@ -789,6 +945,16 @@ fn set_times(ino: u32, atim: i64, mtim: i64, flags: i32) {
     n.ctim = t;
 }
 wasi!(__vfs_fd_filestat_set_times(fd: i32, atim: i64, mtim: i64, flags: i32) {
+    let _ = atim;
+    match st().fd(fd) {
+        Ok(Fd::HFile(f)) => {
+            let _ = f.borrow_mut().flush();
+            let p = f.borrow().path.clone();
+            return ret(crate::host::set_mtime(&p, host_mtime(mtim, flags)));
+        }
+        Ok(Fd::HDir { path, .. }) => return ret(crate::host::set_mtime(&path, host_mtime(mtim, flags))),
+        _ => {}
+    }
     match st().fd(fd) {
         Ok(Fd::File { ino, .. }) | Ok(Fd::Dir { ino, .. }) => {
             set_times(ino, atim, mtim, flags);
@@ -800,8 +966,13 @@ wasi!(__vfs_fd_filestat_set_times(fd: i32, atim: i64, mtim: i64, flags: i32) {
 });
 wasi!(__vfs_fd_advise(_fd: i32, _off: i64, _len: i64, _adv: i32) { 0 });
 wasi!(__vfs_fd_allocate(_fd: i32, _off: i64, _len: i64) { 0 });
-wasi!(__vfs_fd_sync(_fd: i32) { 0 });
-wasi!(__vfs_fd_datasync(_fd: i32) { 0 });
+wasi!(__vfs_fd_sync(fd: i32) {
+    match st().fd(fd) {
+        Ok(Fd::HFile(f)) => ret(f.borrow_mut().flush()),
+        _ => 0,
+    }
+});
+wasi!(__vfs_fd_datasync(fd: i32) { __vfs_fd_sync(fd) });
 wasi!(__vfs_fd_close(fd: i32) {
     let s = st();
     match s.fds.get_mut(fd as usize) {
@@ -830,9 +1001,13 @@ wasi!(__vfs_fd_renumber(from: i32, to: i32) {
 });
 wasi!(__vfs_fd_seek(fd: i32, off: i64, whence: i32, out: i32) {
     let s = st();
+    if let Ok(Fd::HFile(f)) = s.fd(fd) {
+        let r = f.borrow_mut().seek(whence, off);
+        return match r { Ok(p) => { put_u64(out, p); 0 } Err(e) => e };
+    }
     let size = match s.fd(fd) {
         Ok(Fd::File { ino, .. }) => s.ino(ino).size() as i64,
-        Ok(Fd::Dir { .. }) => return EISDIR,
+        Ok(Fd::Dir { .. }) | Ok(Fd::HDir { .. }) => return EISDIR,
         Ok(_) => return ESPIPE,
         Err(e) => return e,
     };
@@ -848,6 +1023,7 @@ wasi!(__vfs_fd_seek(fd: i32, off: i64, whence: i32, out: i32) {
 wasi!(__vfs_fd_tell(fd: i32, out: i32) {
     match st().fd(fd) {
         Ok(Fd::File { pos, .. }) => { put_u64(out, pos); 0 }
+        Ok(Fd::HFile(f)) => { put_u64(out, f.borrow().pos); 0 }
         Ok(_) => ESPIPE,
         Err(e) => e,
     }
@@ -898,19 +1074,31 @@ wasi!(__vfs_fd_pwrite(fd: i32, iovs: i32, n: i32, off: i64, nwritten: i32) {
 });
 wasi!(__vfs_fd_readdir(fd: i32, buf: i32, len: i32, cookie: i64, used: i32) {
     let s = st();
-    let ino = match dir_of(fd) { Ok(i) => i, Err(e) => return e };
-    let mut entries: Vec<(String, u32)> = vec![(".".into(), ino), ("..".into(), s.ino(ino).parent)];
-    if let Ok(m) = s.children(ino) {
-        entries.extend(m.iter().map(|(k, v)| (k.clone(), *v)));
-    }
+    // (name, ino, filetype)
+    let entries: Vec<(String, u64, u8)> = match s.fd(fd) {
+        Ok(Fd::HDir { path, .. }) => {
+            let list = match crate::host::list(&path) { Ok(l) => l, Err(e) => return e };
+            let mut v = vec![(".".to_string(), crate::host::ino_of(&path), FT_DIR), ("..".to_string(), crate::host::ino_of(&crate::host::parent(&path)), FT_DIR)];
+            v.extend(list.into_iter().map(|(n, t)| { let i = crate::host::ino_of(&crate::host::join(&path, &n)); (n, i, t) }));
+            v
+        }
+        _ => {
+            let ino = match dir_of(fd) { Ok(i) => i, Err(e) => return e };
+            let mut v = vec![(".".to_string(), ino as u64, FT_DIR), ("..".to_string(), s.ino(ino).parent as u64, FT_DIR)];
+            if let Ok(m) = s.children(ino) {
+                v.extend(m.iter().map(|(k, c)| (k.clone(), *c as u64, s.ino(*c).ft())));
+            }
+            v
+        }
+    };
     let out = bytes(buf, len);
     let mut p = 0usize;
-    for (i, (name, child)) in entries.iter().enumerate().skip(cookie as usize) {
+    for (i, (name, child, ft)) in entries.iter().enumerate().skip(cookie as usize) {
         let mut ent = vec![0u8; 24];
         ent[0..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
-        ent[8..16].copy_from_slice(&(*child as u64).to_le_bytes());
+        ent[8..16].copy_from_slice(&child.to_le_bytes());
         ent[16..20].copy_from_slice(&(name.len() as u32).to_le_bytes());
-        ent[20] = s.ino(*child).ft();
+        ent[20] = *ft;
         ent.extend_from_slice(name.as_bytes());
         let k = ent.len().min(out.len() - p);
         out[p..p + k].copy_from_slice(&ent[..k]);
@@ -924,8 +1112,45 @@ wasi!(__vfs_fd_readdir(fd: i32, buf: i32, len: i32, cookie: i64, used: i32) {
 wasi!(__vfs_path_open(dirfd: i32, dirflags: i32, path: i32, plen: i32, oflags: i32,
                       rights: i64, _inh: i64, fdflags: i32, outfd: i32) {
     let s = st();
-    let dir = match dir_of(dirfd) { Ok(d) => d, Err(e) => return e };
-    let p = str_at(path, plen);
+    let p0 = str_at(path, plen);
+    let rights = rights as u64;
+    let (dir, p) = match base_of(dirfd, &p0) {
+        Ok(Base::Mem(d, rp)) => (d, rp),
+        Ok(Base::Host(abs)) => {
+            use crate::host;
+            let want_write = rights & RIGHT_FD_WRITE != 0;
+            let f = match host::stat(&abs) {
+                Ok(h) => {
+                    if oflags & 1 != 0 && oflags & 4 != 0 { return EEXIST; }
+                    if h.ft == FT_DIR {
+                        if want_write && oflags & 2 == 0 && rights & RIGHT_FD_READ == 0 { return EISDIR; }
+                        Fd::HDir { path: abs, preopen: false }
+                    } else if oflags & 2 != 0 {
+                        return ENOTDIR;
+                    } else {
+                        let f = host::HFile::new(abs, rights & RIGHT_FD_READ != 0, want_write, fdflags & 1 != 0, oflags & 8 != 0 && want_write);
+                        Fd::HFile(Rc::new(RefCell::new(f)))
+                    }
+                }
+                Err(ENOENT) if oflags & 1 != 0 => {
+                    if let Err(e) = host::create(&abs) { return e; }
+                    let f = host::HFile::new(abs, rights & RIGHT_FD_READ != 0, want_write, fdflags & 1 != 0, false);
+                    Fd::HFile(Rc::new(RefCell::new(f)))
+                }
+                Err(e) => return e,
+            };
+            let fd = s.new_fd(f);
+            put_u32(outfd, fd as u32);
+            return 0;
+        }
+        Err(e) => return e,
+    };
+    if let Some(k) = std_stream(dir, &p) {
+        let f = match s.fd(k) { Ok(f) => f, Err(e) => return e };
+        let fd = s.new_fd(f);
+        put_u32(outfd, fd as u32);
+        return 0;
+    }
     let follow = dirflags & 1 != 0;
     let ino = match s.resolve(dir, &p, follow) {
         Ok(i) => {
@@ -949,7 +1174,6 @@ wasi!(__vfs_path_open(dirfd: i32, dirflags: i32, path: i32, plen: i32, oflags: i
         }
         Err(e) => return e,
     };
-    let rights = rights as u64;
     let want_write = rights & RIGHT_FD_WRITE != 0;
     let f = match &s.ino(ino).node {
         Node::Dir(_) => {
@@ -973,32 +1197,60 @@ wasi!(__vfs_path_open(dirfd: i32, dirflags: i32, path: i32, plen: i32, oflags: i
 });
 wasi!(__vfs_path_create_directory(dirfd: i32, path: i32, plen: i32) {
     let s = st();
-    ret((|| {
-        let dir = dir_of(dirfd)?;
-        let (p, name) = s.resolve_parent(dir, &str_at(path, plen))?;
-        s.mkdir_at(p, &name).map(|_| ())
+    ret((|| match base_of(dirfd, &str_at(path, plen))? {
+        Base::Host(abs) => crate::host::mkdir(&abs),
+        Base::Mem(dir, rp) => {
+            let (p, name) = s.resolve_parent(dir, &rp)?;
+            s.mkdir_at(p, &name).map(|_| ())
+        }
     })())
 });
 wasi!(__vfs_path_filestat_get(dirfd: i32, flags: i32, path: i32, plen: i32, buf: i32) {
     let s = st();
-    let dir = match dir_of(dirfd) { Ok(d) => d, Err(e) => return e };
-    match s.resolve(dir, &str_at(path, plen), flags & 1 != 0) {
+    let (dir, p) = match base_of(dirfd, &str_at(path, plen)) {
+        Ok(Base::Mem(d, rp)) => (d, rp),
+        Ok(Base::Host(abs)) => return match crate::host::stat(&abs) {
+            Ok(h) => { write_hstat(buf, &abs, &h, flags & 1 != 0); 0 }
+            Err(e) => e,
+        },
+        Err(e) => return e,
+    };
+    if let Some(k) = std_stream(dir, &p) {
+        return __vfs_fd_filestat_get(k, buf);
+    }
+    match s.resolve(dir, &p, flags & 1 != 0) {
         Ok(i) => { write_filestat(buf, i, s.ino(i)); 0 }
         Err(e) => e,
     }
 });
 wasi!(__vfs_path_filestat_set_times(dirfd: i32, flags: i32, path: i32, plen: i32, atim: i64, mtim: i64, fst: i32) {
     let s = st();
-    let dir = match dir_of(dirfd) { Ok(d) => d, Err(e) => return e };
-    match s.resolve(dir, &str_at(path, plen), flags & 1 != 0) {
+    let (dir, p) = match base_of(dirfd, &str_at(path, plen)) {
+        Ok(Base::Mem(d, rp)) => (d, rp),
+        Ok(Base::Host(abs)) => return ret(crate::host::set_mtime(&abs, host_mtime(mtim, fst))),
+        Err(e) => return e,
+    };
+    match s.resolve(dir, &p, flags & 1 != 0) {
         Ok(i) => { set_times(i, atim, mtim, fst); 0 }
         Err(e) => e,
     }
 });
 wasi!(__vfs_path_readlink(dirfd: i32, path: i32, plen: i32, buf: i32, blen: i32, used: i32) {
     let s = st();
-    let dir = match dir_of(dirfd) { Ok(d) => d, Err(e) => return e };
-    match s.resolve(dir, &str_at(path, plen), false) {
+    let (dir, p) = match base_of(dirfd, &str_at(path, plen)) {
+        Ok(Base::Mem(d, rp)) => (d, rp),
+        Ok(Base::Host(abs)) => return match crate::host::readlink(&abs) {
+            Ok(t) => {
+                let k = t.len().min(blen as usize);
+                bytes(buf, k as i32).copy_from_slice(&t.as_bytes()[..k]);
+                put_u32(used, k as u32);
+                0
+            }
+            Err(e) => e,
+        },
+        Err(e) => return e,
+    };
+    match s.resolve(dir, &p, false) {
         Ok(i) => match &s.ino(i).node {
             Node::Link(t) => {
                 let k = t.len().min(blen as usize);
@@ -1013,15 +1265,20 @@ wasi!(__vfs_path_readlink(dirfd: i32, path: i32, plen: i32, buf: i32, blen: i32,
 });
 wasi!(__vfs_path_symlink(old: i32, olen: i32, dirfd: i32, path: i32, plen: i32) {
     let s = st();
-    ret((|| {
-        let dir = dir_of(dirfd)?;
-        let (p, name) = s.resolve_parent(dir, &str_at(path, plen))?;
-        s.create_at(p, &name, Node::Link(str_at(old, olen))).map(|_| ())
+    ret((|| match base_of(dirfd, &str_at(path, plen))? {
+        Base::Host(abs) => crate::host::symlink(&str_at(old, olen), &abs),
+        Base::Mem(dir, rp) => {
+            let (p, name) = s.resolve_parent(dir, &rp)?;
+            s.create_at(p, &name, Node::Link(str_at(old, olen))).map(|_| ())
+        }
     })())
 });
 wasi!(__vfs_path_link(ofd: i32, oflags: i32, old: i32, olen: i32, nfd: i32, new: i32, nlen: i32) {
     let s = st();
     ret((|| {
+        if let (Base::Host(a), Base::Host(b)) = (base_of(ofd, &str_at(old, olen))?, base_of(nfd, &str_at(new, nlen))?) {
+            return crate::host::hardlink(&a, &b);
+        }
         let src = s.resolve(dir_of(ofd)?, &str_at(old, olen), oflags & 1 != 0)?;
         if matches!(s.ino(src).node, Node::Dir(_)) { return Err(EPERM); }
         let (p, name) = s.resolve_parent(dir_of(nfd)?, &str_at(new, nlen))?;
@@ -1034,8 +1291,11 @@ wasi!(__vfs_path_link(ofd: i32, oflags: i32, old: i32, olen: i32, nfd: i32, new:
 wasi!(__vfs_path_unlink_file(dirfd: i32, path: i32, plen: i32) {
     let s = st();
     ret((|| {
-        let p = str_at(path, plen);
-        let (parent, name) = s.resolve_parent(dir_of(dirfd)?, &p)?;
+        let (dir, p) = match base_of(dirfd, &str_at(path, plen))? {
+            Base::Host(abs) => return crate::host::unlink(&abs),
+            Base::Mem(d, rp) => (d, rp),
+        };
+        let (parent, name) = s.resolve_parent(dir, &p)?;
         let ino = s.lookup(parent, &name).ok_or(ENOENT)?;
         if matches!(s.ino(ino).node, Node::Dir(_)) { return Err(EISDIR); }
         if p.ends_with('/') { return Err(ENOTDIR); }
@@ -1048,7 +1308,11 @@ wasi!(__vfs_path_unlink_file(dirfd: i32, path: i32, plen: i32) {
 wasi!(__vfs_path_remove_directory(dirfd: i32, path: i32, plen: i32) {
     let s = st();
     ret((|| {
-        let (parent, name) = s.resolve_parent(dir_of(dirfd)?, &str_at(path, plen))?;
+        let (dir, p) = match base_of(dirfd, &str_at(path, plen))? {
+            Base::Host(abs) => return crate::host::rmdir(&abs),
+            Base::Mem(d, rp) => (d, rp),
+        };
+        let (parent, name) = s.resolve_parent(dir, &p)?;
         if name == "." { return Err(EINVAL); }
         let ino = s.lookup(parent, &name).ok_or(ENOENT)?;
         if !s.children(ino)?.is_empty() { return Err(ENOTEMPTY); }
@@ -1062,6 +1326,9 @@ wasi!(__vfs_path_remove_directory(dirfd: i32, path: i32, plen: i32) {
 wasi!(__vfs_path_rename(ofd: i32, old: i32, olen: i32, nfd: i32, new: i32, nlen: i32) {
     let s = st();
     ret((|| {
+        if let (Base::Host(a), Base::Host(b)) = (base_of(ofd, &str_at(old, olen))?, base_of(nfd, &str_at(new, nlen))?) {
+            return crate::host::rename(&a, &b);
+        }
         let (op, oname) = s.resolve_parent(dir_of(ofd)?, &str_at(old, olen))?;
         let src = s.lookup(op, &oname).ok_or(ENOENT)?;
         let (np, nname) = s.resolve_parent(dir_of(nfd)?, &str_at(new, nlen))?;

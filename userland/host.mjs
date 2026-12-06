@@ -14,6 +14,11 @@ const args = process.argv.slice(2);
 const wasmPath = args[0];
 const scriptArg = args.indexOf("--script");
 const SLICE_MS = 60;
+// --fos: emulate Flash OS's fos.* system calls with Node's fs and
+// child_process (pipes, not real ptys), to test host mode.
+// --ansi: report an ANSI terminal (as when embedded in Flash OS's terminal).
+const FOS = args.includes("--fos");
+const ANSI = args.includes("--ansi");
 
 const module = new WebAssembly.Module(fs.readFileSync(wasmPath));
 let ex, mem;
@@ -57,8 +62,77 @@ function unwind(p) {
 }
 let bufSize = 0;
 
+// ---- a stand-in for fos.* ----
+import cp from "node:child_process";
+import os from "node:os";
+const fosHandles = new Map();
+let fosNext = 1, fosErr = "";
+function fos(op, a) {
+  const b64 = (buf) => Buffer.from(buf).toString("base64");
+  const meta = (p) => {
+    const l = fs.lstatSync(p);
+    let m = l;
+    try { m = fs.statSync(p); } catch {}
+    const t = l.isSymbolicLink() ? (m.isDirectory() ? "L" : "l") : m.isDirectory() ? "d" : m.isFile() ? "f" : "o";
+    return { type: t, size: m.size, mtime: m.mtimeMs / 1000, mode: m.mode & 0o7777 };
+  };
+  switch (op) {
+    case "cwd": return process.cwd();
+    case "home": return os.homedir();
+    case "getenv": return process.env[a[0]] ?? null;
+    case "stat": return meta(a[0]);
+    case "list": return fs.readdirSync(a[0]).map((n) => { try { return { name: n, ...meta(a[0] + "/" + n) }; } catch { return null; } }).filter(Boolean);
+    case "read": { const d = fs.readFileSync(a[0]); return b64(a[1] ? d.subarray(0, a[1]) : d); }
+    case "readText": return fs.readFileSync(a[0], "utf8");
+    case "write": {
+      const d = Buffer.from(a[1], "base64");
+      if (a[2]) fs.appendFileSync(a[0], d); else { fs.writeFileSync(a[0] + ".fos-tmp", d); fs.renameSync(a[0] + ".fos-tmp", a[0]); }
+      return true;
+    }
+    case "mkdir": fs.mkdirSync(a[0], { recursive: true }); return true;
+    case "rename": fs.renameSync(a[0], a[1]); return true;
+    case "remove": fs.rmSync(a[0], { recursive: true }); return true;
+    case "exec": {
+      const r = cp.spawnSync("/bin/sh", ["-c", a[0]], { timeout: a[1] || 10000 });
+      return { code: r.status ?? -9, stdout: String(r.stdout), stderr: String(r.stderr) };
+    }
+    case "ptyOpen": {
+      const ch = cp.spawn("/bin/sh", ["-c", a[3]], { cwd: a[2] || undefined, env: { ...process.env, TERM: "xterm-256color" } });
+      const h = { ch, buf: [], exit: null, closed: false };
+      ch.stdout.on("data", (d) => h.buf.push(d));
+      ch.stderr.on("data", (d) => h.buf.push(d));
+      ch.on("close", (c) => { h.exit = c ?? -1; h.closed = true; });
+      fosHandles.set(fosNext, h);
+      return fosNext++;
+    }
+    case "recv": {
+      const h = fosHandles.get(a[0]);
+      if (!h) return null;
+      const d = Buffer.concat(h.buf); h.buf = [];
+      if (!d.length && h.closed) return null;
+      return b64(d);
+    }
+    case "send": { const h = fosHandles.get(a[0]); h?.ch.stdin.write(Buffer.from(a[1], "base64")); return true; }
+    case "status": { const h = fosHandles.get(a[0]); return h ? { open: true, exitCode: h.exit } : { open: false }; }
+    case "ptyResize": return true;
+    case "close": fosHandles.delete(a[0]); return true;
+    default: throw new Error("unknown call fos." + op);
+  }
+}
+let sysReply = Buffer.alloc(0);
+
 const t0 = Date.now();
 const flash = {
+  fb_term_info: () => (ANSI ? 100 | (30 << 12) | (1 << 24) : 96 | (38 << 12)),
+  fb_sys(p, l) {
+    if (!FOS) return -1;
+    const req = JSON.parse(Buffer.from(u8().subarray(p, p + l)).toString("utf8"));
+    let r = null, e = null;
+    try { r = fos(req.op, req.args); } catch (err) { e = `${err.message} (os error ${err.errno !== undefined ? -err.errno : 5})`; }
+    sysReply = Buffer.from(JSON.stringify({ r, e }));
+    return sysReply.length;
+  },
+  fb_sys_read(dst) { u8().set(sysReply, dst); },
   fb_write(p, l) {
     const s = Buffer.from(u8().subarray(p, p + l)).toString("utf8");
     out += s;
@@ -180,10 +254,13 @@ async function main() {
       p = step();
     } while (p.kind !== "wait" && p.kind !== "yield" && Date.now() - sliceStart < SLICE_MS);
     if (p.kind === "wait") {
-      feedScript();
+      // type the next scripted line only when something waits for input
+      // with no timeout (the shell's prompt, a program reading the tty)
+      const typing = p.until === Infinity;
+      if (typing) feedScript();
       while (!keys.length && !interrupted && Date.now() < p.until) {
         await new Promise((r) => setTimeout(r, 5));
-        feedScript();
+        if (typing) feedScript();
       }
     } else await new Promise((r) => setImmediate(r));
   }

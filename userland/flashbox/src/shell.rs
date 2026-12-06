@@ -757,7 +757,37 @@ pub fn take_job() -> Vec<String> {
     unsafe { std::mem::take(&mut JOB) }
 }
 
-const BUILTINS: &[&str] = &["cd", "exit", "export", "unset", "set", "history", "help", "type", "which", "source", ".", "read", "shift", "time"];
+const BUILTINS: &[&str] = &["cd", "exit", "export", "unset", "set", "history", "help", "type", "which", "source", ".", "read", "shift", "time", "host"];
+
+/// The environment as it was at startup, to tell host commands what changed.
+static mut START_ENV: Option<Vec<(String, String)>> = None;
+
+fn env_snapshot() {
+    unsafe { START_ENV = Some(std::env::vars().collect()) };
+}
+
+/// `export`/`unset` for what changed since startup (COLUMNS and LINES stay
+/// out: a pty carries the real size).
+#[allow(static_mut_refs)]
+fn env_diff() -> String {
+    let start: std::collections::HashMap<String, String> = unsafe { START_ENV.clone().unwrap_or_default() }.into_iter().collect();
+    let now: std::collections::HashMap<String, String> = std::env::vars().collect();
+    let mut out = String::new();
+    for (k, v) in &now {
+        if k == "COLUMNS" || k == "LINES" || k == "PWD" || k == "OLDPWD" {
+            continue;
+        }
+        if start.get(k) != Some(v) {
+            out.push_str(&format!("export {k}={}; ", crate::host::shq(v)));
+        }
+    }
+    for k in start.keys() {
+        if !now.contains_key(k) && k != "COLUMNS" && k != "LINES" {
+            out.push_str(&format!("unset {k}; "));
+        }
+    }
+    out
+}
 
 fn tilde(s: &str) -> String {
     let home = std::env::var("HOME").unwrap_or_default();
@@ -1111,6 +1141,28 @@ impl Shell {
         if BUILTINS.contains(&name.as_str()) {
             return self.builtin(argv);
         }
+        let host = vfs::st().host;
+        if host && name.contains('/') {
+            // a flashbox stub, a script for flashbox's sh (no #!), or a host program
+            let head = match crate::host::read(&crate::host::join(&cwd_string(), &name), Some(64)) {
+                Ok(h) => h,
+                Err(e) => {
+                    eprintln!("sh: {name}: {}", errstr(e));
+                    return if e == vfs::ENOENT { 127 } else { 126 };
+                }
+            };
+            if let Some(rest) = head.strip_prefix(b"#!flashbox ") {
+                let mut a = argv.clone();
+                a[0] = String::from_utf8_lossy(rest).trim().to_string();
+                return spawn_prog(a);
+            }
+            if !head.starts_with(b"#!") && !head.starts_with(b"\x7fELF") && std::str::from_utf8(&head).is_ok() {
+                let mut a = vec!["sh".to_string()];
+                a.extend(argv);
+                return spawn_prog(a);
+            }
+            return self.host_run(&argv);
+        }
         if name.contains('/') {
             let data = match std::fs::read(&name) {
                 Ok(d) => d,
@@ -1129,11 +1181,145 @@ impl Shell {
             a.extend(argv);
             return spawn_prog(a);
         }
-        if crate::progs::exists(&name) {
+        // Under WASI these can only describe flashbox itself; the host knows better.
+        let host_first = host && matches!(name.as_str(), "uname" | "uptime");
+        if crate::progs::exists(&name) && !host_first {
             return spawn_prog(argv);
+        }
+        if host && crate::host::has_command(&name) {
+            return self.host_run(&argv);
         }
         eprintln!("sh: {name}: command not found");
         127
+    }
+
+    /// Runs a command on the host, on a pty of its own (Flash OS's ptyOpen).
+    /// Whichever of stdin/stdout/stderr is the terminal is the pty, relayed
+    /// both ways; a pipe or file goes through a temporary host file instead.
+    fn host_run(&mut self, argv: &[String]) -> i32 {
+        use crate::host::{self as h, shq};
+        let s = vfs::st();
+        let fds: Vec<Fd> = (0..3).map(|i| s.fds[i].clone().unwrap_or(Fd::Tty)).collect();
+        let is_tty = |f: &Fd| matches!(f, Fd::Tty);
+        static mut SEQ: u32 = 0;
+        let seq = unsafe {
+            SEQ += 1;
+            SEQ
+        };
+        let tag = format!("/tmp/.flashbox-{}-{}", (vfs::now_ms() as u64) % 1_000_000, seq);
+        let mut cmd = env_diff();
+        cmd.push_str("exec ");
+        cmd.push_str(&argv.iter().map(|a| shq(a)).collect::<Vec<_>>().join(" "));
+        let mut temps = vec![];
+        if !is_tty(&fds[0]) {
+            let mut data = vec![];
+            while let Ok(chunk) = vfs::read_fd(0, 1 << 16, None) {
+                if chunk.is_empty() {
+                    break;
+                }
+                data.extend(chunk);
+            }
+            let f = format!("{tag}.in");
+            if h::create(&f).and_then(|_| if data.is_empty() { Ok(()) } else { h::append(&f, &data) }).is_err() {
+                eprintln!("sh: cannot write {f}");
+                return 126;
+            }
+            cmd.push_str(&format!(" < {}", shq(&f)));
+            temps.push(f);
+        }
+        let same_out = match (&fds[1], &fds[2]) {
+            (Fd::PipeW(a), Fd::PipeW(b)) => std::rc::Rc::ptr_eq(a, b),
+            (Fd::HFile(a), Fd::HFile(b)) => std::rc::Rc::ptr_eq(a, b),
+            _ => false,
+        };
+        let out_f = format!("{tag}.out");
+        let err_f = format!("{tag}.err");
+        if !is_tty(&fds[1]) {
+            cmd.push_str(&format!(" > {}", shq(&out_f)));
+            temps.push(out_f.clone());
+        }
+        if !is_tty(&fds[2]) {
+            if same_out {
+                cmd.push_str(" 2>&1");
+            } else {
+                cmd.push_str(&format!(" 2> {}", shq(&err_f)));
+                temps.push(err_f.clone());
+            }
+        }
+        let (mut cols, mut rows, _) = h::term_info();
+        let pty = match h::pty_open(cols, rows, &cwd_string(), &cmd) {
+            Ok(p) if p > 0 => p,
+            Ok(_) | Err(_) => {
+                eprintln!("sh: {}: could not start it on the host", argv[0]);
+                return 126;
+            }
+        };
+        let _ = std::io::stdout().flush();
+        let mut sent_intr = false;
+        loop {
+            let mut busy = false;
+            match h::recv(pty) {
+                None => break,
+                Some(d) if !d.is_empty() => {
+                    vfs::host_write(&d);
+                    busy = true;
+                }
+                _ => {}
+            }
+            let mut keys = vec![];
+            while let Some(k) = vfs::key_now() {
+                keys.push(if k == b'\n' { b'\r' } else { k });
+            }
+            if vfs::poll_intr() {
+                keys.push(3); // the pty turns it into SIGINT
+                vfs::st().intr = false;
+                sent_intr = true;
+            }
+            if !keys.is_empty() {
+                h::send(pty, &keys);
+                busy = true;
+            }
+            let (c, r, _) = h::term_info();
+            if (c, r) != (cols, rows) {
+                (cols, rows) = (c, r);
+                h::resize(pty, cols, rows);
+            }
+            if !busy {
+                vfs::wait(15.0);
+            }
+        }
+        let mut code = h::exit_code(pty);
+        for _ in 0..20 {
+            if code.is_some() {
+                break;
+            }
+            vfs::wait(5.0);
+            code = h::exit_code(pty);
+        }
+        h::close(pty);
+        for (fd, f) in [(1, &out_f), (2, &err_f)] {
+            if temps.contains(f) {
+                if let Ok(d) = h::read(f, None) {
+                    let mut off = 0;
+                    while off < d.len() {
+                        match vfs::write_fd(fd, &d[off..(off + (1 << 16)).min(d.len())], None) {
+                            Ok(n) => off += n,
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+        }
+        for f in temps {
+            let _ = h::unlink(&f);
+        }
+        // fos reports a death by signal as -1
+        match code {
+            Some(-1) if sent_intr => 130,
+            Some(-1) => 128 + 9,
+            Some(c) => c,
+            None => 0,
+        }
     }
 
     fn builtin(&mut self, argv: Vec<String>) -> i32 {
@@ -1228,7 +1414,10 @@ impl Shell {
                     if BUILTINS.contains(&a.as_str()) {
                         if argv[0] == "type" { println!("{a} is a shell builtin") } else { println!("{a}: shell builtin") }
                     } else if crate::progs::exists(a) {
-                        if argv[0] == "type" { println!("{a} is /bin/{a}") } else { println!("/bin/{a}") }
+                        if argv[0] == "type" { println!("{a} is a flashbox program") } else { println!("/bin/{a}") }
+                    } else if vfs::st().host && crate::host::has_command(a) {
+                        let p = crate::host::exec(&format!("command -v {}", crate::host::shq(a)), 5000).map(|r| r.1.trim().to_string()).unwrap_or_default();
+                        if argv[0] == "type" { println!("{a} is {p} (host)") } else { println!("{p}") }
                     } else {
                         eprintln!("{a}: not found");
                         code = 1;
@@ -1279,6 +1468,17 @@ impl Shell {
                     }
                 }
             }
+            "host" => {
+                if argv.len() < 2 {
+                    eprintln!("usage: host COMMAND [ARGS...]   (runs it on the host, not in flashbox)");
+                    return 2;
+                }
+                if !vfs::st().host {
+                    eprintln!("host: there is no host here (run flashbox in Flash OS's Ruffle)");
+                    return 126;
+                }
+                self.host_run(&argv[1..])
+            }
             "time" => {
                 let t0 = vfs::now_ms();
                 let c = if argv.len() > 1 { self.run(argv[1..].to_vec()) } else { 0 };
@@ -1310,77 +1510,156 @@ impl Shell {
         let cwd = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or("/".into());
         let home = std::env::var("HOME").unwrap_or_default();
         let shown = if cwd == home { "~".to_string() } else if let Some(r) = cwd.strip_prefix(&format!("{home}/")) { format!("~/{r}") } else { cwd };
-        format!("user@flash:{shown}$ ")
+        let user = std::env::var("USER").unwrap_or_else(|_| "user".into());
+        let hostname = hostname();
+        if vfs::st().ansi {
+            // OSC 0 titles the window, as bash's prompt does on most distributions
+            format!("\x1b]0;flashbox: {shown}\x07\x1b[1;32m{user}@{hostname}\x1b[0m:\x1b[1;34m{shown}\x1b[0m$ ")
+        } else {
+            format!("{user}@{hostname}:{shown}$ ")
+        }
     }
 
     // ---- interactive line editing ----
+
+    /// Reads one line. On an ANSI terminal the cursor moves within the line
+    /// (Left/Right, Home/End, Ctrl-A/E/K/U/W, Delete); on the plain terminal
+    /// editing happens at the end of the line.
     fn read_line(&mut self, prompt: &str) -> Option<String> {
-        vfs::host_write(prompt.as_bytes());
-        let mut line = String::new();
+        let ansi = vfs::st().ansi;
+        vfs::term_write(prompt.as_bytes());
+        let mut line: Vec<char> = vec![];
+        let mut cur = 0usize;
         let mut hist = self.history.len();
         let mut last_tab = false;
-        let redraw = |line: &str, new: &str| {
-            let mut b = vec![8u8; line.chars().count()];
-            b.extend_from_slice(new.as_bytes());
-            vfs::host_write(&b);
+        // Redraws from the cursor's old column; leaves it at `cur`.
+        let redraw = |line: &[char], old: usize, cur: usize| {
+            let mut out = String::new();
+            if ansi {
+                if old > 0 {
+                    out.push_str(&format!("\x1b[{old}D"));
+                }
+                out.extend(line.iter());
+                out.push_str("\x1b[K");
+                let back = line.len() - cur;
+                if back > 0 {
+                    out.push_str(&format!("\x1b[{back}D"));
+                }
+            } else {
+                out.extend(std::iter::repeat('\x08').take(old));
+                out.extend(line.iter());
+            }
+            vfs::host_write(out.as_bytes());
         };
         loop {
             let Some(k) = vfs::get_key() else {
-                vfs::host_write(b"^C\n");
+                vfs::term_write(b"^C\n");
                 vfs::st().intr = false;
                 return None;
             };
             let tab = k == 9;
+            let before = (line.clone(), cur);
             match k {
                 b'\r' | b'\n' => {
-                    vfs::host_write(b"\n");
-                    return Some(line);
+                    vfs::term_write(b"\n");
+                    return Some(line.into_iter().collect());
                 }
                 8 | 127 => {
-                    if line.pop().is_some() {
-                        vfs::host_write(b"\x08");
+                    if cur > 0 {
+                        if !ansi && cur == line.len() {
+                            line.pop();
+                            cur -= 1;
+                            vfs::term_erase();
+                            continue;
+                        }
+                        line.remove(cur - 1);
+                        cur -= 1;
                     }
                 }
                 4 if line.is_empty() => {
-                    vfs::host_write(b"\n(use 'exit' to leave, or just close the player)\n");
+                    vfs::term_write(b"\n(type 'exit' to leave)\n");
                     return None;
                 }
+                4 if cur < line.len() => {
+                    line.remove(cur);
+                }
+                1 => cur = 0,
+                5 => cur = line.len(),
+                11 => line.truncate(cur),
                 21 => {
-                    redraw(&line, "");
-                    line.clear();
+                    line.drain(..cur);
+                    cur = 0;
+                }
+                23 => {
+                    let mut k = cur;
+                    while k > 0 && line[k - 1] == ' ' {
+                        k -= 1;
+                    }
+                    while k > 0 && line[k - 1] != ' ' {
+                        k -= 1;
+                    }
+                    line.drain(k..cur);
+                    cur = k;
                 }
                 12 => {
-                    vfs::host_write(b"\x0c");
-                    vfs::host_write(prompt.as_bytes());
-                    vfs::host_write(line.as_bytes());
+                    vfs::host_write(if ansi { b"\x1b[H\x1b[2J" } else { b"\x0c" });
+                    vfs::term_write(prompt.as_bytes());
+                    redraw(&line, 0, cur);
+                    continue;
                 }
                 27 => {
-                    let a = vfs::get_key();
-                    let b = vfs::get_key();
-                    if a == Some(b'[') && (b == Some(b'A') || b == Some(b'B')) {
-                        if b == Some(b'A') && hist > 0 {
-                            hist -= 1;
-                        } else if b == Some(b'B') && hist < self.history.len() {
-                            hist += 1;
-                        } else {
-                            continue;
+                    // ESC [ params final | ESC O final
+                    let Some(b1) = vfs::get_key() else { continue };
+                    let mut params = String::new();
+                    let fin = if b1 == b'[' || b1 == b'O' {
+                        loop {
+                            let Some(c) = vfs::get_key() else { break 0 };
+                            if (0x40..=0x7e).contains(&c) {
+                                break c;
+                            }
+                            params.push(c as char);
                         }
-                        let new = self.history.get(hist).cloned().unwrap_or_default();
-                        redraw(&line, &new);
-                        line = new;
+                    } else {
+                        0
+                    };
+                    match (fin, params.as_str()) {
+                        (b'A', _) | (b'B', _) => {
+                            if fin == b'A' && hist > 0 {
+                                hist -= 1;
+                            } else if fin == b'B' && hist < self.history.len() {
+                                hist += 1;
+                            } else {
+                                continue;
+                            }
+                            line = self.history.get(hist).map(|h| h.chars().collect()).unwrap_or_default();
+                            cur = line.len();
+                        }
+                        (b'C', _) if ansi && cur < line.len() => cur += 1,
+                        (b'D', _) if ansi && cur > 0 => cur -= 1,
+                        (b'H', _) | (b'~', "1") | (b'~', "7") if ansi => cur = 0,
+                        (b'F', _) | (b'~', "4") | (b'~', "8") if ansi => cur = line.len(),
+                        (b'~', "3") if cur < line.len() => {
+                            line.remove(cur);
+                        }
+                        _ => continue,
                     }
                 }
                 9 => {
-                    let (add, list) = complete(&line);
+                    let head: String = line[..cur].iter().collect();
+                    let (add, list) = complete(&head);
                     if !add.is_empty() {
-                        line.push_str(&add);
-                        vfs::host_write(add.as_bytes());
+                        for (i, c) in add.chars().enumerate() {
+                            line.insert(cur + i, c);
+                        }
+                        cur += add.chars().count();
                     } else if last_tab && list.len() > 1 {
-                        vfs::host_write(format!("\n{}\n{prompt}{line}", list.join("  ")).as_bytes());
+                        vfs::term_write(format!("\n{}\n{prompt}", list.join("  ")).as_bytes());
+                        redraw(&line, 0, cur);
+                        last_tab = tab;
+                        continue;
                     }
                 }
                 k if k >= 32 => {
-                    // collect a UTF-8 sequence
                     let mut bytes = vec![k];
                     if k >= 0xC0 {
                         let more = if k >= 0xF0 { 3 } else if k >= 0xE0 { 2 } else { 1 };
@@ -1390,17 +1669,35 @@ impl Shell {
                             }
                         }
                     }
-                    let s = String::from_utf8_lossy(&bytes).into_owned();
-                    line.push_str(&s);
-                    vfs::host_write(s.as_bytes());
+                    for c in String::from_utf8_lossy(&bytes).chars() {
+                        line.insert(cur, c);
+                        cur += 1;
+                    }
+                    if cur == line.len() {
+                        // typing at the end: just echo it
+                        let echo: String = line[before.1..].iter().collect();
+                        vfs::host_write(echo.as_bytes());
+                        last_tab = tab;
+                        continue;
+                    }
                 }
                 _ => {}
+            }
+            if (line.clone(), cur) != before {
+                if !ansi {
+                    // the plain terminal can only redraw from the end
+                    redraw(&line, before.0.len(), line.len());
+                    cur = line.len();
+                } else {
+                    redraw(&line, before.1, cur);
+                }
             }
             last_tab = tab;
         }
     }
 
     pub fn interactive_loop(&mut self) {
+        env_snapshot();
         loop {
             vfs::st().intr = false;
             let p = self.prompt();
@@ -1423,12 +1720,15 @@ impl Shell {
             if self.history.last() != Some(&src) {
                 self.history.push(src.clone());
             }
+            let (cols, rows, _) = crate::host::term_info();
+            std::env::set_var("COLUMNS", cols.to_string());
+            std::env::set_var("LINES", rows.to_string());
             self.run_src(&src);
             if vfs::st().intr {
-                vfs::host_write(b"\n");
+                vfs::term_write(b"\n");
             }
             if let Some(c) = self.exit.take() {
-                vfs::host_write(format!("[exit {c}: this is the only shell, so here is a fresh prompt]\n").as_bytes());
+                vfs::term_write(format!("[exit {c}: this is the only shell, so here is a fresh prompt]\n").as_bytes());
                 self.last = c;
             }
         }
@@ -1445,6 +1745,9 @@ fn complete(line: &str) -> (String, Vec<String>) {
         cands.extend(BUILTINS.iter().map(|s| s.to_string()));
         cands.extend(crate::progs::names().map(String::from));
         cands.extend(["if", "then", "else", "fi", "for", "while", "do", "done"].map(String::from));
+        if vfs::st().host && !word.is_empty() {
+            cands.extend(crate::host::path_commands().iter().filter(|c| c.starts_with(word)).cloned());
+        }
         cands.retain(|c| c.starts_with(word));
         cands.sort();
         cands.dedup();
@@ -1492,6 +1795,21 @@ fn common_prefix(v: &[String]) -> String {
     first[..n].to_string()
 }
 
+fn cwd_string() -> String {
+    std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "/".into())
+}
+
+fn hostname() -> String {
+    static mut NAME: Option<String> = None;
+    #[allow(static_mut_refs)]
+    unsafe {
+        NAME.get_or_insert_with(|| {
+            std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()).ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "flash".into())
+        })
+        .clone()
+    }
+}
+
 pub fn errstr(e: i32) -> &'static str {
     match e {
         vfs::ENOENT => "No such file or directory",
@@ -1507,7 +1825,7 @@ fn help() {
     let mut names: Vec<&str> = crate::progs::names().collect();
     names.sort();
     println!("flashbox shell. Programs in /bin:\n");
-    let w = crate::seed::COLUMNS / 12;
+    let w = (crate::host::term_info().0 / 12).max(1);
     for row in names.chunks(w) {
         println!("  {}", row.iter().map(|n| format!("{n:<11}")).collect::<String>());
     }
@@ -1518,6 +1836,13 @@ Keys: Tab completes, Up/Down history, Ctrl-C interrupts, Ctrl-L clears, Ctrl-U e
 Most programs take --help.",
         BUILTINS.join(" ")
     );
+    if vfs::st().host {
+        println!(
+            "\nOn the host: any other command (vim, git, python3...) runs on the host Linux on a pty
+of its own; `host CMD` runs one there even if flashbox has a program of that name.
+Files are the host's."
+        );
+    }
 }
 
 /// `sh [-c CMD | FILE [ARGS...]]`

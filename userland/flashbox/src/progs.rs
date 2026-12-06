@@ -58,7 +58,7 @@ pub fn run(argv: &[String]) -> i32 {
         "find" => find(argv),
         "xargs" => xargs(argv),
         "whoami" => {
-            println!("user");
+            println!("{}", std::env::var("USER").unwrap_or_else(|_| "user".into()));
             0
         }
         "hostname" => {
@@ -66,7 +66,7 @@ pub fn run(argv: &[String]) -> i32 {
             0
         }
         "clear" => {
-            print!("\x0c");
+            print!("{}", if crate::vfs::st().ansi { "\x1b[H\x1b[2J\x1b[3J" } else { "\x0c" });
             0
         }
         "uptime" => {
