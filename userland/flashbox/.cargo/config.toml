@@ -1,0 +1,3 @@
+# AVM2 has no SIMD and the i64 lowering cannot handle it: keep it off.
+[target.wasm32-wasip1]
+rustflags = ["-C", "target-feature=-simd128"]

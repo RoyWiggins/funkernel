@@ -1,0 +1,9 @@
+[package]
+name = "selfwasi"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Binds a module's WASI imports to its own __vfs_* exports"
+
+[dependencies]
+walrus = "0.23"
