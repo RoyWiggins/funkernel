@@ -20,7 +20,9 @@ flashos-machine.swf (flash_os src/FlashMachine.as)
       │                     programs are the guest's (busybox over a pty)
       ├─ Files              the guest's file tree
       ├─ Flash Web Server   AS3 HTTP server listening on the guest's 127.0.0.1:8080
-      └─ Flash Web Browser  tinybrowser.swf; http://localhost/ is the guest's
+      ├─ Flash Web Browser  tinybrowser.swf; http://localhost/ is the guest's
+      └─ Linux Display      the guest's /dev/fb0 (640x480), with the window's mouse
+                            and keys as its /dev/input tablet and keyboard
 ```
 
 - **fosd** (`fosd/`, a static aarch64 binary in the initramfs, started by `inittab`)
@@ -34,6 +36,11 @@ flashos-machine.swf (flash_os src/FlashMachine.as)
   (`uk_frame`) until fosd's reply comes back: about 80 ms in Ruffle.
 - **The Linux console** (hvc0, a root shell) is on Ctrl+Alt+C, and in
   Applications ▸ Linux Console.
+- **The display** is unkernel's `kwfb` and `kwinput` drivers, served the same way. The
+  machine copies the framebuffer into a BitmapData each frame while a Linux Display
+  window is open, and queues the window's input as Linux input events (IRQ 5).
+  `fbdemo` (`fbdemo/`, in the initramfs) is a small paint program for it: run it in the
+  Flash Terminal, then open Applications ▸ Linux Display.
 
 ## Building
 
@@ -57,8 +64,9 @@ a built flash_os checkout with `dist/tinybrowser.swf` from tinybrowser-as3.
 
 ## Limits
 
-- The guest has no display yet, so no Linux graphical programs. The Flash desktop is
-  the screen.
+- There are no graphical Linux programs beyond `fbdemo`. The initramfs is busybox only,
+  and there's no framebuffer console. X or Wayland apps would need a distro image on a
+  virtual disk, and would run as interpreted aarch64.
 - The guest has no network. `localhost` works (the browser and server above). Other
   URLs in the browser go out over Flash's own network.
 - fosd runs as aarch64 interpreted by the kernel (unkernel's JIT needs runtime wasm,

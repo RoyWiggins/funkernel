@@ -22,11 +22,13 @@ for f in flashos-machine.swf flashos-desktop.swf flashbox.swf tinybrowser.swf; d
   [ -s "$FLASH_OS/dist/$f" ] || { echo "missing $FLASH_OS/dist/$f: build flash_os (./build.sh) or set FLASH_OS"; exit 1; }
 done
 
-# 1. fosd, for the guest (static aarch64)
+# 1. fosd and fbdemo, for the guest (static aarch64)
 rustup target add aarch64-unknown-linux-musl >/dev/null 2>&1 || true
 (cd fosd && cargo build --release --target aarch64-unknown-linux-musl)   # fosd/.cargo: rust-lld, static
-mkdir -p overlay/usr/sbin
+(cd fbdemo && cargo build --release --target aarch64-unknown-linux-musl)   # a framebuffer demo
+mkdir -p overlay/usr/sbin overlay/usr/bin
 cp fosd/target/aarch64-unknown-linux-musl/release/fosd overlay/usr/sbin/fosd
+cp fbdemo/target/aarch64-unknown-linux-musl/release/fbdemo overlay/usr/bin/fbdemo
 
 # 2. The initramfs: unkernel's, with the overlay appended (a later cpio member wins)
 (cd overlay && find . -mindepth 1 | LC_ALL=C sort | cpio -o -H newc -R 0:0 --quiet) > "$ROOT/build/overlay.cpio"
