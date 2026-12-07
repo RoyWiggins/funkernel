@@ -43,4 +43,7 @@ IRQ=$(node irqaddr.mjs "$ROOT/build/kernel-async.wasm")
 
 # 4. Flash OS
 for f in flashos-machine.swf flashos-desktop.swf flashbox.swf tinybrowser.swf; do cp "$FLASH_OS/dist/$f" "$OUT/"; done
-echo "Built $OUT/ (open $OUT/flashos-machine.swf)"
+# 5. The web demo (GitHub Pages: docs/flashos/, with Ruffle's web player)
+mkdir -p "$ROOT/docs/flashos"
+cp "$OUT"/*.swf "$ROOT/docs/flashos/"
+echo "Built $OUT/ (open $OUT/flashos-machine.swf) and docs/flashos/"

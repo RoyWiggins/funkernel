@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Flash OS on funkernel: Linux and a Flash desktop in one Flash movie</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html, body { margin: 0; height: 100%; background: #07040f; color: #ddd; font: 14px system-ui, sans-serif; }
+  body { display: flex; flex-direction: column; }
+  header { padding: 10px 16px; display: flex; gap: 16px; align-items: baseline; flex-wrap: wrap; border-bottom: 1px solid #2a2140; }
+  header h1 { margin: 0; font-size: 17px; color: #ffb347; }
+  header p { margin: 0; color: #a99cc4; flex: 1; min-width: 300px; }
+  a { color: #8cf; }
+  #stage { flex: 1; min-height: 560px; position: relative; }
+  #stage > * { position: absolute; inset: 0; width: 100%; height: 100%; }
+  #status { padding: 6px 16px; font-size: 12px; color: #8a8; border-top: 1px solid #2a2140; }
+  details { padding: 0 16px 10px; color: #a99cc4; max-width: 900px; }
+  summary { cursor: pointer; padding: 6px 0; }
+  code { color: #ffd9a0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Flash OS on funkernel</h1>
+  <p>A Linux kernel compiled to Flash boots in this movie, and <a href="https://github.com/RoyWiggins/flash_os">Flash OS</a>'s desktop runs beside it as its screen. Flash apps run natively in the player; Linux answers their system calls. Click the player before typing. It takes about a minute to boot.</p>
+</header>
+<div id="stage"></div>
+<div id="status">Starting…</div>
+<details>
+  <summary>What to try, and how it works</summary>
+  <ul>
+    <li><b>Flash Terminal</b> (start menu): <a href="https://github.com/RoyWiggins/funkernel/tree/flashbox/userland">flashbox</a>, a shell and 64 utilities compiled to Flash. Its files and the programs it starts are the guest Linux's. Try <code>uname -a</code>, <code>ls /</code>, <code>ps | head</code>.</li>
+    <li><b>Applications ▸ Flash Web Server</b>, then its <b>Open in Flash Web Browser</b> button: an HTTP server written in ActionScript 3 listening inside Linux, browsed by <a href="https://github.com/RoyWiggins/tinybrowser-as3">tinybrowser</a>, a web engine compiled to Flash.</li>
+    <li><b>Linux Display</b>: run <code>fbdemo</code> in the terminal, then open Applications ▸ Linux Display and draw.</li>
+    <li><b>Ctrl+Alt+C</b>: the Linux console (a root shell on hvc0).</li>
+  </ul>
+  <p>The kernel is <a href="https://github.com/pithings/unkernel">unkernel</a> (Linux compiled to WebAssembly), converted to AVM2 by <a href="https://github.com/RoyWiggins/wasm2flash">wasm2flash</a>. A daemon in its initramfs, fosd, serves the desktop's system calls over a serial port that the machine movie provides. Source and details: <a href="https://github.com/RoyWiggins/funkernel/tree/flashbox/distro">funkernel/distro</a>. It's faster in Ruffle's desktop app or in Adobe Flash Player 32 (open <code>flashos-machine.swf</code> with the other four SWFs beside it). The SWFs contain the Linux kernel and busybox (GPL-2.0): their source is in the unkernel repository.</p>
+</details>
+<script>
+  const params = new URLSearchParams(location.search);
+  const RUFFLE = params.get("ruffle") || "https://cdn.jsdelivr.net/npm/@ruffle-rs/ruffle@0.8.0/ruffle.js";
+  const status = (t) => (document.getElementById("status").textContent = t);
+  window.flashosStatus = status;      // the machine movie reports its progress here
+  function loadScript(src) {
+    return new Promise((resolve, reject) => {
+      const s = document.createElement("script");
+      s.src = src; s.onload = resolve; s.onerror = reject;
+      document.head.appendChild(s);
+    });
+  }
+  (async () => {
+    window.RufflePlayer = window.RufflePlayer || {};
+    window.RufflePlayer.config = {
+      autoplay: "on", unmuteOverlay: "hidden", splashScreen: true, letterbox: "off",
+      scale: "noScale", forceScale: true, contextMenu: "on", warnOnUnsupportedContent: false,
+      showSwfDownload: false, allowScriptAccess: true, maxExecutionDuration: 60, logLevel: params.get("log") || "warn", allowNetworking: "all",
+    };
+    try { await loadScript(RUFFLE); }
+    catch (e) { status("Couldn't load Ruffle from " + RUFFLE); return; }
+    const ruffle = window.RufflePlayer.newest();
+    const player = ruffle.createPlayer();
+    document.getElementById("stage").appendChild(player);
+    status("Loading the machine…");
+    try {
+      await player.ruffle().load({ url: new URL("flashos-machine.swf", location.href).href });
+    } catch (e) { status("Couldn't load the machine: " + e); return; }
+    status("Starting…");
+  })();
+</script>
+</body>
+</html>

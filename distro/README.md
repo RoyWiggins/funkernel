@@ -42,6 +42,13 @@ flashos-machine.swf (flash_os src/FlashMachine.as)
   `fbdemo` (`fbdemo/`, in the initramfs) is a small paint program for it: run it in the
   Flash Terminal, then open Applications ▸ Linux Display.
 
+## On the web
+
+`docs/flashos/` is the same movie with Ruffle's web player (GitHub Pages:
+`/flashos/`). In Ruffle 0.8.0 in Chrome, the desktop is up about 45 s after the page
+opens. The page passes `allowScriptAccess` so the machine can show its progress
+(`flashosStatus`), and `?ruffle=URL` picks another Ruffle build.
+
 ## Building
 
 ```
