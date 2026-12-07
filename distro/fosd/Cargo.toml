@@ -1,0 +1,18 @@
+[package]
+name = "fosd"
+version = "0.1.0"
+edition = "2021"
+description = "Flash OS system calls served from inside funkernel's Linux, over a serial port"
+license = "MIT"
+
+[dependencies]
+serde_json = "1"
+base64 = "0.22"
+libc = "0.2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

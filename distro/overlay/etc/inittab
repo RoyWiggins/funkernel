@@ -1,0 +1,6 @@
+::sysinit:/kw/lib/sysinit
+::sysinit:/bin/hostname flashos
+hvc0::respawn:-/bin/sh
+::respawn:/bin/env HOME=/root PATH=/usr/sbin:/usr/bin:/sbin:/bin SHELL=/bin/sh /usr/sbin/fosd /dev/ttyACM0
+::ctrlaltdel:/bin/reboot
+::shutdown:/usr/lib/kw/shutdown

@@ -1,0 +1,2 @@
+funkernel + Flash OS: this is the Linux console (hvc0).
+fosd serves the Flash desktop's system calls on /dev/ttyACM0.

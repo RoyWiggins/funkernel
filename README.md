@@ -48,6 +48,13 @@ node tools/host.mjs build/kernel32.wasm --lowered --script     # after step 4
 
 Both boot to the shell, run `uname -a`, and power off in about 3 s under V8.
 
+## A distro: Linux with Flash OS as its desktop
+
+`distro/` builds one Flash movie holding this kernel, an initramfs with `fosd` (Flash OS's
+system calls, served from inside Linux), and [Flash OS](https://github.com/RoyWiggins/flash_os)'s
+desktop, which runs beside the kernel in the same player. Its terminal runs flashbox from
+`userland/`. See [distro/README.md](distro/README.md).
+
 ## Speed
 
 In native Ruffle desktop on a 2-core cloud VM, with software GL:
