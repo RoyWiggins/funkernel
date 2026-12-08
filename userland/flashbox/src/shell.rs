@@ -774,7 +774,7 @@ pub fn take_job() -> Vec<String> {
     unsafe { std::mem::take(&mut JOB) }
 }
 
-const BUILTINS: &[&str] = &["cd", "exit", "export", "unset", "set", "history", "help", "type", "which", "source", ".", "read", "shift", "time", "host"];
+const BUILTINS: &[&str] = &["cd", "pwd", "exit", "export", "unset", "set", "history", "help", "type", "which", "source", ".", "read", "shift", "time", "host"];
 
 /// The environment as it was at startup, to tell host commands what changed.
 static mut START_ENV: Option<Vec<(String, String)>> = None;
@@ -1221,6 +1221,15 @@ impl Shell {
     /// both ways; a pipe or file goes through a temporary host file instead.
     fn host_run(&mut self, argv: &[String]) -> i32 {
         use crate::host::{self as h, shq};
+        // A Flash movie named by its path runs through flashrun (on funkernel: a Flash OS window),
+        // whether or not it's marked executable, which binfmt_misc would need.
+        let swf_argv: Vec<String>;
+        let argv = if argv[0].contains('/') && is_swf(&argv[0]) && std::fs::metadata("/usr/bin/flashrun").is_ok() {
+            swf_argv = std::iter::once("/usr/bin/flashrun".to_string()).chain(argv.iter().cloned()).collect();
+            &swf_argv[..]
+        } else {
+            argv
+        };
         if BG.with(|f| f.get()) {
             // in the background on the host: started, not waited for (its output is dropped)
             let cmd = format!("{}cd {} && {} </dev/null >/dev/null 2>&1 & echo $!", env_diff(), shq(&cwd_string()),
@@ -1373,12 +1382,18 @@ impl Shell {
                     }
                     Some(d) => d.to_string(),
                 };
-                let old = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-                match std::env::set_current_dir(&target) {
+                // the logical path, like any POSIX shell's cd: `..` drops the last part of the path
+                // as written (a link stays in it), and the runtime is given a clean absolute path
+                let old = cwd_string();
+                let logical = normalize(&if target.starts_with('/') { target.clone() } else { format!("{old}/{target}") });
+                let physical_ok = std::fs::metadata(&logical).map(|m| m.is_dir()).unwrap_or(false);
+                let chosen = if physical_ok { logical } else { target.clone() };
+                match std::env::set_current_dir(&chosen) {
                     Ok(()) => {
                         std::env::set_var("OLDPWD", old);
-                        let new = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-                        std::env::set_var("PWD", new);
+                        let new = if physical_ok { chosen } else { normalize(&cwd_string()) };
+                        if !physical_ok { let _ = std::env::set_current_dir(&new); }
+                        std::env::set_var("PWD", &new);
                         0
                     }
                     Err(e) => {
@@ -1391,6 +1406,18 @@ impl Shell {
                         1
                     }
                 }
+            }
+            "pwd" => {
+                // logical by default (the path as cd'd into); -P resolves links
+                if argv.iter().skip(1).any(|a| a == "-P") {
+                    match std::fs::canonicalize(cwd_string()) {
+                        Ok(p) => println!("{}", p.to_string_lossy()),
+                        Err(_) => println!("{}", cwd_string()),
+                    }
+                } else {
+                    println!("{}", cwd_string());
+                }
+                0
             }
             "exit" => {
                 let c = argv.get(1).and_then(|s| s.parse().ok()).unwrap_or(self.last);
@@ -1836,6 +1863,26 @@ fn common_prefix(v: &[String]) -> String {
         n -= 1;
     }
     first[..n].to_string()
+}
+
+/// Does the file start with a SWF header (FWS, CWS or ZWS)?
+fn is_swf(path: &str) -> bool {
+    use std::io::Read;
+    let mut b = [0u8; 3];
+    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut b)).is_ok() && matches!(&b, b"FWS" | b"CWS" | b"ZWS")
+}
+
+/// `.` and `..` worked out in the text of an absolute path (no links followed).
+fn normalize(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for c in path.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => { parts.pop(); }
+            _ => parts.push(c),
+        }
+    }
+    format!("/{}", parts.join("/"))
 }
 
 fn cwd_string() -> String {

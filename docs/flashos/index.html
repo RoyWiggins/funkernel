@@ -25,10 +25,11 @@
   /* off screen but focusable: what the phone's keyboard types into */
   #keys { position: fixed; left: 0; bottom: 0; width: 1px; height: 1px; opacity: 0; border: 0; padding: 0; font-size: 16px; }
   #stage.drop { outline: 3px dashed #ffb347; outline-offset: -3px; }
-  /* a small screen gets the whole 1280x720 desktop, scaled to fit */
+  /* a small screen: the desktop takes the screen's shape, drawn larger and scaled down (fit()) */
   body.small header p { display: none; }
   body.small header, body.small #tools { padding-top: 4px; padding-bottom: 4px; }
-  body.small #stage { flex: none; min-height: 0; aspect-ratio: 16 / 9; width: min(100vw, calc((100vh - 84px) * 16 / 9)); margin: 0 auto; }
+  body.small #stage { min-height: 0; overflow: hidden; }
+  body.small #stage > * { inset: auto; left: 0; top: 0; transform-origin: 0 0; }
 </style>
 </head>
 <body>
@@ -79,14 +80,26 @@
     };
     try { await loadScript(RUFFLE); }
     catch (e) { status("Couldn't load Ruffle from " + RUFFLE); return; }
-    const small = innerWidth < 1100 || innerHeight < 640;
-    if (small) {
-      document.body.classList.add("small");
-      Object.assign(window.RufflePlayer.config, { scale: "showAll", letterbox: "on" });
-    }
+    const small = Math.min(innerWidth, innerHeight) < 640;
+    if (small) document.body.classList.add("small");
     const ruffle = window.RufflePlayer.newest();
     const player = ruffle.createPlayer();
     document.getElementById("stage").appendChild(player);
+    if (small) {
+      // The movie lays itself out to the player's size (no scaling), so the player is made
+      // larger, with the stage's proportions, and scaled down: about 640 pixels on the short side.
+      const stageEl = document.getElementById("stage");
+      const fit = () => {
+        const w = stageEl.clientWidth, h = stageEl.clientHeight;
+        const k = Math.min(1, Math.min(w, h) / 640);
+        player.style.width = Math.round(w / k) + "px";
+        player.style.height = Math.round(h / k) + "px";
+        player.style.transform = `scale(${k})`;
+      };
+      fit();
+      addEventListener("resize", fit);
+      new ResizeObserver(fit).observe(stageEl);
+    }
     status("Loading the machine…");
     try {
       await player.ruffle().load({ url: new URL("flashos-machine.swf", location.href).href });

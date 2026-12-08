@@ -32,6 +32,7 @@ cp fosd/target/aarch64-unknown-linux-musl/release/fosd overlay/usr/sbin/fosd
 cp fbdemo/target/aarch64-unknown-linux-musl/release/fbdemo overlay/usr/bin/fbdemo
 cp flashrun/target/aarch64-unknown-linux-musl/release/flashrun overlay/usr/bin/flashrun
 cp "$FLASH_OS"/dist/wallpapers/*.swf overlay/usr/share/flashos/wallpapers/ 2>/dev/null || true
+chmod 755 overlay/usr/share/flashos/wallpapers/*.swf overlay/usr/share/flashos/desktop/*.swf   # Flash movies are programs (binfmt_misc)
 
 # 2. The initramfs: unkernel's, with the overlay appended (a later cpio member wins)
 (cd overlay && find . -mindepth 1 | LC_ALL=C sort | cpio -o -H newc -R 0:0 --quiet) > "$ROOT/build/overlay.cpio"

@@ -65,7 +65,8 @@ opens. The page passes `allowScriptAccess` so the machine can show its progress
 The page's **Keyboard** button focuses a hidden text field, so a phone shows its
 keyboard; what's typed goes to the focused window (`flashosType`). **Upload to desktop**
 (or dropping files on the player) copies files into `/root/Desktop` (`flashosUpload`).
-On a small screen the whole 1280x720 desktop is scaled to fit (`showAll`).
+On a small screen the desktop takes the screen's shape: the player is laid out larger
+(about 640 pixels on the short side) and scaled down with CSS.
 
 ## Building
 
