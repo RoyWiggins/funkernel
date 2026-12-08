@@ -1,5 +1,8 @@
 /out/
 /fosd/target/
 /fbdemo/target/
+/flashrun/target/
 /overlay/usr/sbin/fosd
 /overlay/usr/bin/fbdemo
+/overlay/usr/bin/flashrun
+/overlay/usr/share/flashos/wallpapers/*.swf

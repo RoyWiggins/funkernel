@@ -1,0 +1,16 @@
+[package]
+name = "flashrun"
+version = "0.1.0"
+edition = "2021"
+description = "A Flash movie as a Linux process: opens it in a Flash OS window, lives as long as the window"
+license = "MIT"
+
+[dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -21,6 +21,8 @@ flashos-machine.swf (flash_os src/FlashMachine.as)
       ├─ Files              the guest's file tree
       ├─ Flash Web Server   AS3 HTTP server listening on the guest's 127.0.0.1:8080
       ├─ Flash Web Browser  tinybrowser.swf; http://localhost/ is the guest's
+      ├─ Flash Store        Flash games from Flashpoint, installed onto the desktop
+      ├─ SWF windows        any .swf on the desktop or run in Linux; each one a process
       └─ Linux Display      the guest's /dev/fb0 (640x480), with the window's mouse
                             and keys as its /dev/input tablet and keyboard
 ```
@@ -42,12 +44,28 @@ flashos-machine.swf (flash_os src/FlashMachine.as)
   `fbdemo` (`fbdemo/`, in the initramfs) is a small paint program for it: run it in the
   Flash Terminal, then open Applications ▸ Linux Display.
 
+- **The desktop** is `/root/Desktop`, seeded on first boot from
+  `/usr/share/flashos/desktop` (EZPlatformer, MIT, by Adam Saltsman; a link to the
+  wallpapers) by `/etc/flashos/rc`.
+- **Flash movies as processes.** `/etc/flashos/rc` registers the `FWS`, `CWS` and `ZWS`
+  magic with binfmt_misc, so `./game.swf` runs `flashrun` (`flashrun/`). flashrun tells
+  fosd over `/run/flashos.sock`, fosd tells the desktop (`swfOpen`), and the movie opens
+  in a window. flashrun stays running, named after the movie, until the window closes;
+  killing it closes the window (`procGone`). A movie opened from the desktop gets a
+  flashrun too (`procSpawn`, `flashrun --attach`).
+- **Wallpapers**: Flash OS's wallpaper movies are in `/usr/share/flashos/wallpapers`.
+
 ## On the web
 
 `docs/flashos/` is the same movie with Ruffle's web player (GitHub Pages:
 `/flashos/`). In Ruffle 0.8.0 in Chrome, the desktop is up about 45 s after the page
 opens. The page passes `allowScriptAccess` so the machine can show its progress
 (`flashosStatus`), and `?ruffle=URL` picks another Ruffle build.
+
+The page's **Keyboard** button focuses a hidden text field, so a phone shows its
+keyboard; what's typed goes to the focused window (`flashosType`). **Upload to desktop**
+(or dropping files on the player) copies files into `/root/Desktop` (`flashosUpload`).
+On a small screen the whole 1280x720 desktop is scaled to fit (`showAll`).
 
 ## Building
 
@@ -74,6 +92,8 @@ a built flash_os checkout with `dist/tinybrowser.swf` from tinybrowser-as3.
 - There are no graphical Linux programs beyond `fbdemo`. The initramfs is busybox only,
   and there's no framebuffer console. X or Wayland apps would need a distro image on a
   virtual disk, and would run as interpreted aarch64.
+- Files you add (uploads, Flash Store installs) are in the initramfs and are gone
+  when the page reloads.
 - The guest has no network. `localhost` works (the browser and server above). Other
   URLs in the browser go out over Flash's own network.
 - fosd runs as aarch64 interpreted by the kernel (unkernel's JIT needs runtime wasm,

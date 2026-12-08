@@ -1,0 +1,19 @@
+#!/bin/sh
+# Flash OS on funkernel, at boot (from /etc/inittab, after unkernel's own sysinit).
+
+# Flash movies are programs: binfmt_misc hands any executable file starting with a
+# SWF header to flashrun, which opens it in a Flash OS window (and lives as long).
+d=/proc/sys/fs/binfmt_misc
+if [ -d $d ] && { mountpoint -q $d || mount -t binfmt_misc binfmt_misc $d 2>/dev/null; }; then
+	for m in FWS CWS ZWS; do
+		[ -e $d/swf-$m ] || printf ':swf-%s:M::%s::/usr/bin/flashrun:\n' $m $m > $d/register
+	done
+fi
+
+# The desktop is ~/Desktop: seed it the first time
+mkdir -p /root/Desktop /root/Games /root/Pictures
+if [ ! -e /root/.config/flashos/seeded ]; then
+	cp -a /usr/share/flashos/desktop/. /root/Desktop/
+	chmod 755 /root/Desktop/*.swf 2>/dev/null
+	mkdir -p /root/.config/flashos && : > /root/.config/flashos/seeded
+fi

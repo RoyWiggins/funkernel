@@ -264,6 +264,8 @@ enum Node {
     While(Box<Node>, Box<Node>, bool),
     For(String, Option<Vec<Word>>, Box<Node>),
     Group(Box<Node>),
+    /// `cmd &`: a host command runs on the host in the background; anything else runs here, in the foreground.
+    Bg(Box<Node>),
 }
 
 struct Parser {
@@ -322,10 +324,20 @@ impl Parser {
                 Some(Tok::Word(w)) if word_lit(w).map_or(false, |k| KEYWORDS.contains(&k)) => break,
                 _ => {}
             }
-            items.push(self.and_or()?);
+            let item = self.and_or()?;
             match self.peek_op() {
-                Some(";") | Some("\n") | Some("&") => self.pos += 1,
-                _ => break,
+                Some("&") => {
+                    self.pos += 1;
+                    items.push(Node::Bg(Box::new(item)));
+                }
+                Some(";") | Some("\n") => {
+                    self.pos += 1;
+                    items.push(item);
+                }
+                _ => {
+                    items.push(item);
+                    break;
+                }
             }
         }
         Ok(if items.len() == 1 { items.pop().unwrap() } else { Node::Seq(items) })
@@ -734,6 +746,11 @@ struct Io {
     fds: [Fd; 3],
 }
 
+thread_local! {
+    static BG: std::cell::Cell<bool> = std::cell::Cell::new(false);
+    static JOBS: std::cell::Cell<u32> = std::cell::Cell::new(0);
+}
+
 pub struct Shell {
     last: i32,
     args: Vec<String>, // $0, $1...
@@ -959,6 +976,12 @@ impl Shell {
                 if c != 0 { self.exec(b, io) } else { c }
             }
             Node::Group(b) => self.exec(b, io),
+            Node::Bg(b) => {
+                BG.with(|f| f.set(true));
+                let r = self.exec(b, io);
+                BG.with(|f| f.set(false));
+                r
+            }
             Node::If(arms, els) => {
                 let mut r = None;
                 for (c, b) in arms {
@@ -1198,6 +1221,22 @@ impl Shell {
     /// both ways; a pipe or file goes through a temporary host file instead.
     fn host_run(&mut self, argv: &[String]) -> i32 {
         use crate::host::{self as h, shq};
+        if BG.with(|f| f.get()) {
+            // in the background on the host: started, not waited for (its output is dropped)
+            let cmd = format!("{}cd {} && {} </dev/null >/dev/null 2>&1 & echo $!", env_diff(), shq(&cwd_string()),
+                              argv.iter().map(|a| shq(a)).collect::<Vec<_>>().join(" "));
+            return match h::exec(&cmd, 5000) {
+                Ok((_, out, _)) => {
+                    let n = JOBS.with(|j| { j.set(j.get() + 1); j.get() });
+                    println!("[{n}] {}", out.trim());
+                    0
+                }
+                Err(_) => {
+                    eprintln!("sh: {}: could not start it", argv[0]);
+                    126
+                }
+            };
+        }
         let s = vfs::st();
         let fds: Vec<Fd> = (0..3).map(|i| s.fds[i].clone().unwrap_or(Fd::Tty)).collect();
         let is_tty = |f: &Fd| matches!(f, Fd::Tty);

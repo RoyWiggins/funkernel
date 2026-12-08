@@ -15,6 +15,13 @@
 //! Besides Ruffle's calls: fos.tcpConnect(host, port) -> a connection handle (blocking
 //! connect, then like any stream), for movies that speak TCP to the guest (its browser).
 //!
+//! Flash windows as processes: every window of the Flash desktop is a `flashrun`
+//! process in this Linux, connected to /run/flashos.sock while the window is open.
+//!   fos.procSpawn(name) -> {t, pid}   start `flashrun --attach t name` for a window
+//!   fos.procClose(t)                  the window closed: hang up, flashrun exits
+//!                  {"ev": "swfOpen", "t": T, "pid": P, "path": "/x.swf"}   flashrun MOVIE ran
+//!                  {"ev": "procGone", "t": T}         its flashrun ended (killed): close it
+//!
 //! The calls and their results are the same as Ruffle's fos backend
 //! (flash_os/patches/ruffle-fos-syscalls.patch, desktop/src/backends/fos.rs), so
 //! flash_os's apps and flashbox run unchanged. The difference: ptys, sockets and TCP
@@ -30,7 +37,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -161,6 +168,11 @@ struct Fos {
     spawned: Vec<Child>,
     /// Listeners already reported acceptable, until the host accepts.
     flagged: Vec<u32>,
+    /// Flash windows' flashrun processes: token -> its connection (None until it attaches).
+    procs: HashMap<u32, Option<UnixStream>>,
+    /// Connections from flashrun that haven't said who they are yet.
+    pending: Vec<(UnixStream, Vec<u8>)>,
+    next_proc: u32,
 }
 
 impl Fos {
@@ -428,6 +440,24 @@ impl Fos {
                 }
                 Ok(json!(true))
             }
+            "procSpawn" => {
+                let name = s(a.first()).unwrap_or_else(|| "flash".into());
+                let t = self.next_proc;
+                self.next_proc += 1;
+                let child = Command::new("/usr/bin/flashrun")
+                    .arg("--attach").arg(t.to_string()).arg(&name)
+                    .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+                    .spawn().map_err(|e| err(e, "flashrun"))?;
+                let pid = child.id();
+                self.spawned.push(child);
+                self.procs.insert(t, None);
+                Ok(json!({"t": t, "pid": pid}))
+            }
+            "procClose" => {
+                let t = n(a.first()).unwrap_or(0.0) as u32;
+                self.procs.remove(&t); // dropping the connection: flashrun reads EOF and exits
+                Ok(json!(true))
+            }
             // Streams push their output; recv is for anything that asks anyway
             "recv" => Ok(json!("")),
             "close" => {
@@ -635,7 +665,13 @@ fn main() {
         }
     };
     eprintln!("fosd: serving fos {VERSION} on {path}");
-    let mut fos = Fos { handles: HashMap::new(), next: 1, out: VecDeque::new(), last_error: String::new(), spawned: Vec::new(), flagged: Vec::new() };
+    let mut fos = Fos { handles: HashMap::new(), next: 1, out: VecDeque::new(), last_error: String::new(), spawned: Vec::new(), flagged: Vec::new(),
+                       procs: HashMap::new(), pending: Vec::new(), next_proc: 1 };
+    let _ = std::fs::remove_file("/run/flashos.sock");
+    let proc_listener = match UnixListener::bind("/run/flashos.sock") {
+        Ok(l) => { let _ = l.set_nonblocking(true); Some(l) }
+        Err(e) => { eprintln!("fosd: /run/flashos.sock: {e}"); None }
+    };
     fos.send_line(&json!({"ev": "ready", "version": VERSION, "pid": std::process::id()}));
     let mut inbuf: Vec<u8> = Vec::new();
     let mut ended: Vec<u32> = Vec::new();
@@ -653,6 +689,23 @@ fn main() {
             if let Some(fd) = h.listener_fd() {
                 lids.push((id, fds.len()));
                 fds.push(libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
+            }
+        }
+        // flashrun: new connections, their first lines, and their hanging up
+        let proc_at = fds.len();
+        if let Some(l) = &proc_listener {
+            fds.push(libc::pollfd { fd: l.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+        }
+        let pend_at = fds.len();
+        for (st, _) in &fos.pending {
+            fds.push(libc::pollfd { fd: st.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+        }
+        let procs_at = fds.len();
+        let mut pids_order = Vec::new();
+        for (&t, st) in &fos.procs {
+            if let Some(st) = st {
+                fds.push(libc::pollfd { fd: st.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+                pids_order.push(t);
             }
         }
         let first_stream = fds.len();
@@ -714,6 +767,67 @@ fn main() {
             if fds[at].revents != 0 && fos.handles.contains_key(&id) {
                 fos.flagged.push(id);
                 fos.send_line(&json!({"ev": "acceptable", "h": id}));
+            }
+        }
+        // flashrun
+        if proc_listener.is_some() && fds[proc_at].revents != 0 {
+            if let Some(l) = &proc_listener {
+                while let Ok((st, _)) = l.accept() {
+                    let _ = st.set_nonblocking(true);
+                    fos.pending.push((st, Vec::new()));
+                }
+            }
+        }
+        let mut still = Vec::new();
+        for (k, (mut st, mut buf)) in std::mem::take(&mut fos.pending).into_iter().enumerate() {
+            if pend_at + k < procs_at && fds[pend_at + k].revents != 0 {
+                let mut b = [0u8; 4096];
+                match st.read(&mut b) {
+                    Ok(0) => continue,
+                    Ok(k) => buf.extend_from_slice(&b[..k]),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                    Err(_) => continue,
+                }
+            }
+            if let Some(nl) = buf.iter().position(|&c| c == b'\n') {
+                let line = String::from_utf8_lossy(&buf[..nl]).into_owned();
+                let f: Vec<&str> = line.split('\t').collect();
+                match f.as_slice() {
+                    ["open", pid, path] => {
+                        let t = fos.next_proc;
+                        fos.next_proc += 1;
+                        fos.procs.insert(t, Some(st));
+                        let pid: u32 = pid.parse().unwrap_or(0);
+                        fos.send_line(&json!({"ev": "swfOpen", "t": t, "pid": pid, "path": path}));
+                    }
+                    ["attach", t, _pid, _name] => {
+                        let t: u32 = t.parse().unwrap_or(0);
+                        // a window already closed: drop it, and flashrun exits
+                        if let Some(slot) = fos.procs.get_mut(&t) { *slot = Some(st); }
+                    }
+                    _ => {}
+                }
+            } else if buf.len() < 8192 {
+                still.push((st, buf));
+            }
+        }
+        fos.pending = still;
+        for (k, &t) in pids_order.iter().enumerate() {
+            if fds[procs_at + k].revents == 0 { continue; }
+            let gone = match fos.procs.get_mut(&t) {
+                Some(Some(st)) => {
+                    let mut b = [0u8; 256];
+                    match st.read(&mut b) {
+                        Ok(0) => true,
+                        Ok(_) => false,
+                        Err(e) => e.kind() != ErrorKind::WouldBlock,
+                    }
+                }
+                _ => false,
+            };
+            if gone {
+                fos.procs.remove(&t);
+                fos.send_line(&json!({"ev": "procGone", "t": t}));
             }
         }
         fos.spawned.retain_mut(|c| !matches!(c.try_wait(), Ok(Some(_)) | Err(_)));

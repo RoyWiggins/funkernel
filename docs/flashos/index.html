@@ -17,6 +17,18 @@
   details { padding: 0 16px 10px; color: #a99cc4; max-width: 900px; }
   summary { cursor: pointer; padding: 6px 0; }
   code { color: #ffd9a0; }
+  #tools { display: flex; gap: 8px; padding: 6px 16px; align-items: center; flex-wrap: wrap; border-bottom: 1px solid #2a2140; }
+  #tools button { font: inherit; color: #fff; background: #3a2c5c; border: 1px solid #5a4a86; border-radius: 6px; padding: 6px 12px; cursor: pointer; }
+  #tools button:disabled { opacity: .45; cursor: default; }
+  #tools button.on { background: #ff8c00; border-color: #ffb347; color: #111; }
+  #tools span { color: #8a7fa6; font-size: 12px; }
+  /* off screen but focusable: what the phone's keyboard types into */
+  #keys { position: fixed; left: 0; bottom: 0; width: 1px; height: 1px; opacity: 0; border: 0; padding: 0; font-size: 16px; }
+  #stage.drop { outline: 3px dashed #ffb347; outline-offset: -3px; }
+  /* a small screen gets the whole 1280x720 desktop, scaled to fit */
+  body.small header p { display: none; }
+  body.small header, body.small #tools { padding-top: 4px; padding-bottom: 4px; }
+  body.small #stage { flex: none; min-height: 0; aspect-ratio: 16 / 9; width: min(100vw, calc((100vh - 84px) * 16 / 9)); margin: 0 auto; }
 </style>
 </head>
 <body>
@@ -24,6 +36,13 @@
   <h1>Flash OS on funkernel</h1>
   <p>A Linux kernel compiled to Flash boots in this movie, and <a href="https://github.com/RoyWiggins/flash_os">Flash OS</a>'s desktop runs beside it as its screen. Flash apps run natively in the player; Linux answers their system calls. Click the player before typing. It takes about a minute to boot.</p>
 </header>
+<div id="tools">
+  <button id="kbd" disabled title="Opens your phone's keyboard; what you type goes to the focused window">⌨ Keyboard</button>
+  <button id="upload" disabled title="Copies .swf files (or any file) to the desktop, ~/Desktop in the guest">⬆ Upload to desktop</button>
+  <input id="file" type="file" multiple hidden>
+  <span id="toolnote">or drop files on the desktop</span>
+  <input id="keys" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-label="Keyboard input">
+</div>
 <div id="stage"></div>
 <div id="status">Starting…</div>
 <details>
@@ -33,6 +52,9 @@
     <li><b>Applications ▸ Flash Web Server</b>, then its <b>Open in Flash Web Browser</b> button: an HTTP server written in ActionScript 3 listening inside Linux, browsed by <a href="https://github.com/RoyWiggins/tinybrowser-as3">tinybrowser</a>, a web engine compiled to Flash.</li>
     <li><b>Linux Display</b>: run <code>fbdemo</code> in the terminal, then open Applications ▸ Linux Display and draw.</li>
     <li><b>Ctrl+Alt+C</b>: the Linux console (a root shell on hvc0).</li>
+    <li><b>The desktop</b> is <code>/root/Desktop</code> in the guest: click an icon to open it, drag icons to rearrange them. A <code>.swf</code> opens in a window and is a Linux process too (<code>ps</code>, <code>kill</code>); running it in the terminal (<code>./EZPlatformer.swf &amp;</code>) works as well. Upload your own with the button above, or drop them on the desktop.</li>
+    <li><b>Flash Store</b> (start menu): search <a href="https://flashpointarchive.org">Flashpoint</a> for Flash games and install one onto the desktop. Games that load more files from their old site at run time may not work. Installs last until the page is reloaded.</li>
+    <li><b>Settings ▸ Appearance ▸ Wallpaper</b>: a picture or a Flash movie as the wallpaper.</li>
   </ul>
   <p>The kernel is <a href="https://github.com/pithings/unkernel">unkernel</a> (Linux compiled to WebAssembly), converted to AVM2 by <a href="https://github.com/RoyWiggins/wasm2flash">wasm2flash</a>. A daemon in its initramfs, fosd, serves the desktop's system calls over a serial port that the machine movie provides. Source and details: <a href="https://github.com/RoyWiggins/funkernel/tree/flashbox/distro">funkernel/distro</a>. It's faster in Ruffle's desktop app or in Adobe Flash Player 32 (open <code>flashos-machine.swf</code> with the other four SWFs beside it). The SWFs contain the Linux kernel and busybox (GPL-2.0): their source is in the unkernel repository.</p>
 </details>
@@ -57,6 +79,11 @@
     };
     try { await loadScript(RUFFLE); }
     catch (e) { status("Couldn't load Ruffle from " + RUFFLE); return; }
+    const small = innerWidth < 1100 || innerHeight < 640;
+    if (small) {
+      document.body.classList.add("small");
+      Object.assign(window.RufflePlayer.config, { scale: "showAll", letterbox: "on" });
+    }
     const ruffle = window.RufflePlayer.newest();
     const player = ruffle.createPlayer();
     document.getElementById("stage").appendChild(player);
@@ -65,7 +92,72 @@
       await player.ruffle().load({ url: new URL("flashos-machine.swf", location.href).href });
     } catch (e) { status("Couldn't load the machine: " + e); return; }
     status("Starting…");
+    setupTools(player);
   })();
+
+  // The machine movie's page callbacks (ExternalInterface): flashosType(text, key) and
+  // flashosUpload(name, base64, last). They exist once the desktop is up.
+  function setupTools(player) {
+    const kbd = document.getElementById("kbd"), up = document.getElementById("upload");
+    const file = document.getElementById("file"), keys = document.getElementById("keys"), stage = document.getElementById("stage");
+    const note = document.getElementById("toolnote");
+    const ready = () => typeof player.flashosType === "function";
+    const wait = setInterval(() => {
+      if (!ready()) return;
+      clearInterval(wait);
+      kbd.disabled = up.disabled = false;
+    }, 1000);
+
+    // ---- keyboard: a hidden text field the phone types into, forwarded to Flash
+    const PAD = "  ";      // something to delete, so Backspace still sends an event on Android
+    const send = (text, key) => { try { player.flashosType(text || "", key || ""); } catch (e) { console.warn(e); } };
+    kbd.addEventListener("click", () => {
+      if (document.activeElement === keys) { keys.blur(); return; }
+      keys.value = PAD;
+      keys.focus();
+      keys.setSelectionRange(PAD.length, PAD.length);
+    });
+    keys.addEventListener("focus", () => kbd.classList.add("on"));
+    keys.addEventListener("blur", () => kbd.classList.remove("on"));
+    keys.addEventListener("beforeinput", (e) => {
+      e.preventDefault();
+      if (e.inputType === "insertText" || e.inputType === "insertReplacementText" || e.inputType === "insertCompositionText") send(e.data);
+      else if (e.inputType === "deleteContentBackward") send("", "Backspace");
+      else if (e.inputType === "deleteContentForward") send("", "Delete");
+      else if (e.inputType === "insertLineBreak" || e.inputType === "insertParagraph") send("", "Enter");
+    });
+    keys.addEventListener("input", () => { keys.value = PAD; keys.setSelectionRange(PAD.length, PAD.length); });   // in case beforeinput didn't cancel
+    keys.addEventListener("keydown", (e) => {
+      const special = ["Enter", "Tab", "Escape", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"];
+      if (special.includes(e.key)) { e.preventDefault(); send("", e.key); }
+    });
+
+    // ---- uploads: chunks of base64 into ~/Desktop
+    const CHUNK = 192 * 1024;
+    async function uploadFiles(list) {
+      if (!ready()) { note.textContent = "Wait for the desktop to start"; return; }
+      for (const f of list) {
+        const name = f.name.replace(/[\/\x00-\x1f]/g, "_");
+        const data = new Uint8Array(await f.arrayBuffer());
+        for (let off = 0; off < data.length || off === 0; off += CHUNK) {
+          const part = data.subarray(off, off + CHUNK);
+          let bin = "";
+          for (let i = 0; i < part.length; i += 0x8000) bin += String.fromCharCode.apply(null, part.subarray(i, i + 0x8000));
+          note.textContent = `Uploading ${name}… ${Math.round(Math.min(off + CHUNK, data.length) / 1024)} of ${Math.round(data.length / 1024)} KB`;
+          await new Promise((r) => setTimeout(r, 0));     // let the page paint
+          const ok = player.flashosUpload(name, btoa(bin), off + CHUNK >= data.length);
+          if (ok === false) { note.textContent = `Couldn't upload ${name}`; return; }
+          if (data.length === 0) break;
+        }
+        note.textContent = `${name} is on the desktop`;
+      }
+    }
+    up.addEventListener("click", () => file.click());
+    file.addEventListener("change", () => { uploadFiles([...file.files]); file.value = ""; });
+    stage.addEventListener("dragover", (e) => { e.preventDefault(); stage.classList.add("drop"); });
+    stage.addEventListener("dragleave", () => stage.classList.remove("drop"));
+    stage.addEventListener("drop", (e) => { e.preventDefault(); stage.classList.remove("drop"); uploadFiles([...e.dataTransfer.files]); });
+  }
 </script>
 </body>
 </html>

@@ -1,4 +1,5 @@
 ::sysinit:/kw/lib/sysinit
+::sysinit:/etc/flashos/rc
 ::sysinit:/bin/hostname flashos
 hvc0::respawn:-/bin/sh
 ::respawn:/bin/env HOME=/root PATH=/usr/sbin:/usr/bin:/sbin:/bin SHELL=/bin/sh /usr/sbin/fosd /dev/ttyACM0
